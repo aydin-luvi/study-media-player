@@ -1,0 +1,8 @@
+# Study Media Player - the Python packages it needs. start-windows.bat, start-macos.command and
+# start-linux.sh (on systems without apt) install them into a private .venv folder; on Ubuntu /
+# Debian the system packages are used instead:
+#   sudo apt install vlc python3-vlc python3-pyqt6 qt6-wayland ffmpeg libxcb-cursor0
+# The VLC media player itself (the playback engine, libvlc) is installed separately on every system.
+PyQt6>=6.6,<7
+python-vlc>=3.0.20123,<4        # python-vlc 4 is for the future VLC 4; the player uses VLC 3
+imageio-ffmpeg>=0.4.9           # an ffmpeg program for lesson thumbnails (a system ffmpeg is used first)

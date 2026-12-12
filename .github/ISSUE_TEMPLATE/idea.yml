@@ -1,0 +1,20 @@
+name: Idea
+description: Suggest something new or better
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to do?
+      description: Describe the idea, and the situation in which you would use it.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why would it help?
+  - type: textarea
+    id: example
+    attributes:
+      label: An example
+      description: A sketch, or how another program does it (optional).

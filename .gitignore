@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Study data never belongs in the repository
+# (takeaway/: private copies of a real library for the tests, see tests/conftest.py)
+/takeaway/
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Media and builds
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.webm
+build/
+dist/
+*.spec
+*.exe
+
+# Logs and secrets never belong in the repository either
+*.log
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+token.json
+
+# Editors
+.idea/
+.vscode/
+
+# Files operating systems leave in folders
+.DS_Store
+Thumbs.db
+desktop.ini

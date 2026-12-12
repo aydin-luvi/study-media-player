@@ -1,0 +1,48 @@
+name: Something does not work
+description: Report a problem with the player
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a problem. **A security problem?** Please do not report it here:
+        use **Report a vulnerability** under the **Security** tab instead (see SECURITY.md).
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows 10 / 11
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of the player
+      description: Help → About shows it.
+      placeholder: "1.0.0"
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: The steps that lead to the problem.
+      placeholder: |
+        1. Opened a course folder
+        2. Pressed Alt+S
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Error messages, or a screenshot (you can paste or drag it in here).
+    validations:
+      required: true
