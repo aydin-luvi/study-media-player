@@ -245,6 +245,90 @@ def test_frame_mode_plays_real_lecture_and_paints_true_frames(qapp, real_db, rea
         dispose(qapp, w)
 
 
+def test_a_finished_lesson_plays_again(qapp, real_db, real_video_files, no_modal_dialogs):
+    """Reported by a user after publishing (2026-12-12): once a lesson had played to its end,
+    Play did nothing; it played again only after another lesson had been opened. LibVLC 3
+    ignores play() and set_time() on a finished input (play() even returns 0), so the player
+    opens the lesson again: Space and the Play button start it from the beginning, and a point
+    chosen after the end (arrow key, a note's time) shows that point paused, as in a paused
+    lesson; Play goes on from there."""
+    from PyQt6.QtTest import QTest
+    database.set_setting("autoplay_next", "false")
+    database.set_setting("strict_progress_mode", "false")   # (strict: progress = where it is)
+    lesson = part3_lesson()
+    w = make_window(qapp)
+    try:
+        assert not w.controls_widget._autoplay_enabled
+        sink, player = w.video_widget.frame_sink, w.player
+        finished = []
+        player.media_finished.connect(lambda: finished.append(True))
+
+        def play_to_the_end():
+            finished.clear()
+            player.seek_to_ms(player.get_duration() - 1500)
+            if not player.is_playing():
+                player.play()
+            assert wait_until(qapp, lambda: bool(finished), 15), "end of media not reported"
+            process_events(qapp, 300)
+            assert player.has_ended() and not w._is_video_playing
+
+        def plays_from_the_beginning(started: float) -> bool:
+            assert wait_until(qapp, lambda: player.is_playing() and player.get_time() > 1000, 10), \
+                f"not playing again: {player.media_player.get_state()}, {player.get_time()} ms"
+            watched_ms = (time.monotonic() - started) * 1000
+            print(f"   playing again at {player.get_time()} ms, {watched_ms:.0f} ms after the request")
+            return player.get_time() <= watched_ms + 1500 and w._is_video_playing
+
+        w._play_video(lesson, resume=False)
+        assert wait_until(qapp, lambda: player.get_time() > 1000, 15)
+        dur = player.get_duration()
+
+        play_to_the_end()
+        w.activateWindow()
+        started = time.monotonic()
+        QTest.keyClick(w, Qt.Key.Key_Space)
+        assert plays_from_the_beginning(started)
+        v = database.get_video_by_id(lesson["id"])
+        assert v["is_completed"] == 1 and v["progress_pct"] == 100.0   # watching again keeps it
+
+        play_to_the_end()
+        started = time.monotonic()
+        QTest.mouseClick(w.controls_widget.play_btn, Qt.MouseButton.LeftButton)
+        assert plays_from_the_beginning(started)
+
+        # Left arrow after the end: 5 s back, paused there with its picture
+        play_to_the_end()
+        end_ms = player.get_time()
+        delivered = sink.frames_delivered
+        QTest.keyClick(w, Qt.Key.Key_Left)
+        assert wait_until(qapp, lambda: player.cued, 10), "not opened paused at the new point"
+        print(f"   ended at {end_ms} ms, Left arrow: paused at {player.get_time()} ms")
+        assert end_ms - 5000 <= player.get_time() <= end_ms - 5000 + 1500
+        assert sink.frames_delivered > delivered and sink.has_frame()
+
+        # A note's time after the end: paused there, the bar shows it; Play goes on from it
+        play_to_the_end()
+        target = dur * 2 // 5
+        w.notes_widget.seek_requested.emit(target)
+        assert wait_until(qapp, lambda: player.cued, 10), "not opened paused at the note"
+        paused_at = player.get_time()
+        print(f"   note at {target} ms: paused at {paused_at} ms")
+        assert target <= paused_at <= target + 1500
+        process_events(qapp, 500)
+        assert player.get_time() == paused_at and not player.is_playing() and not w._is_video_playing
+        assert abs(w.controls_widget.seek_slider.value() - 1000 * paused_at / dur) <= 2
+        diff, luma, _ = check_shown_picture(w, sink.snapshot())     # its picture is on screen
+        save_shot(w.screen().grabWindow(w.winId()).toImage(), "61_paused_at_a_note_after_the_end.png")
+        print(f"   shown vs decoded: mean abs diff {diff:.2f}, bars' luma {luma:.2f}")
+        assert diff < 6.0 and luma < 1.0
+        QTest.mouseClick(w.controls_widget.play_btn, Qt.MouseButton.LeftButton)
+        assert wait_until(qapp, lambda: player.is_playing() and player.get_time() > paused_at + 500, 10)
+        assert player.get_time() < paused_at + 5000 and w._is_video_playing
+        assert no_modal_dialogs == []
+    finally:
+        dispose(qapp, w)
+
+
 def test_frame_mode_switches_lessons_and_shuts_down_while_playing(qapp, real_db, real_video_files, no_modal_dialogs):
     lesson = part3_lesson()
     other = [v for v in database.get_videos(70) if os.path.isfile(v["file_path"])][-2]   # the lecture before it

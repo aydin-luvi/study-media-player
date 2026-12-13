@@ -143,8 +143,9 @@ class VideoItemDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRect(thumb_x, bar_y, thumb_w, bar_h)
 
-        # Filled progress chunk
-        if is_completed or progress_pct >= 90.0:
+        # Filled progress chunk (green = completed by the Settings rules; a fixed 90 % drew a full
+        # green bar under "92% watched" when the limit was set higher)
+        if is_completed:
             fill_w = thumb_w
             painter.setBrush(QBrush(QColor("#00E676"))) # Green for Completed
             painter.drawRect(thumb_x, bar_y, fill_w, bar_h)
@@ -187,16 +188,18 @@ class VideoItemDelegate(QStyledItemDelegate):
             painter.setPen(QColor("#888888"))
 
         notes_count = video.get('notes_count', 0)
-        # shortened, never drawn under the notes badge in a narrow sidebar
-        status_w = max(10, text_w - (40 if notes_count > 0 else 0))
+        # shortened only where it would reach the notes badge (a fixed 40 px reserve cut
+        # "▶ NOW PLAYING (54%)" to "(5…" with room left before the badge)
+        badge = f"📝{notes_count}" if notes_count > 0 else ""
+        badge_x = card_rect.right() - 6 - (painter.fontMetrics().horizontalAdvance(badge) if badge else 0)
+        status_w = max(10, (badge_x - 8 if badge else text_x + text_w) - text_x)
         painter.drawText(text_x, info_y, painter.fontMetrics().elidedText(
             status_text, Qt.TextElideMode.ElideRight, status_w))
 
-        # Notes count badge
-        if notes_count > 0:
-            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        # Notes count badge, right-aligned
+        if badge:
             painter.setPen(QColor("#3EA6FF"))
-            painter.drawText(card_rect.right() - 32, info_y, f"📝{notes_count}")
+            painter.drawText(badge_x, info_y, badge)
 
         painter.restore()
 
@@ -554,34 +557,38 @@ class PlaylistWidget(QFrame):
             self.course_progress_bar.setValue(int(p))
 
     def get_next_video(self) -> dict:
-        """Returns the next video in sequence."""
-        if not self.current_playlist_id:
-            return None
-        videos = database.get_videos(self.current_playlist_id)
-        if not videos:
-            return None
-        if not self.active_video_id:
-            return videos[0]
-        for idx, v in enumerate(videos):
-            if v['id'] == self.active_video_id:
-                if idx + 1 < len(videos):
-                    return videos[idx + 1]
-                break
-        return None
+        """The lesson after the one loaded (Next, autoplay)."""
+        return self._neighbour(+1)
 
     def get_prev_video(self) -> dict:
-        """Returns the previous video in sequence."""
-        if not self.current_playlist_id:
+        """The lesson before the one loaded (Previous)."""
+        return self._neighbour(-1)
+
+    def _neighbour(self, step: int) -> dict:
+        """The lesson after (+1) or before (-1) the loaded one in the loaded lesson's own course:
+        the list may show another course meanwhile (autoplay used to stop there, and Next did
+        nothing). Lessons whose files are missing are passed over; the first of them is offered
+        only when no playable lesson follows, so its message says why nothing plays (autoplay
+        used to stop at a missing file with a dialog). Without a loaded lesson, Next is the
+        first lesson of the course shown."""
+        active = self.active_video_id
+        loaded = database.get_video_by_id(active) if active else None
+        pid = loaded["playlist_id"] if loaded else self.current_playlist_id
+        if not pid:
             return None
-        videos = database.get_videos(self.current_playlist_id)
-        if not videos:
+        videos = database.get_videos(pid)
+        ids = [v["id"] for v in videos]
+        if active in ids:
+            i = ids.index(active)
+            candidates = videos[i + 1:] if step > 0 else videos[:i][::-1]
+        elif step > 0 and not active:
+            candidates = videos
+        else:
             return None
-        for idx, v in enumerate(videos):
-            if v['id'] == self.active_video_id:
-                if idx - 1 >= 0:
-                    return videos[idx - 1]
-                break
-        return None
+        for v in candidates:
+            if os.path.isfile(v["file_path"]):
+                return v
+        return candidates[0] if candidates else None
 
     def on_thumbnail_ready(self, video_id: int, thumb_path: str):
         self.delegate.update_thumbnail(video_id, thumb_path)
@@ -605,6 +612,9 @@ class PlaylistWidget(QFrame):
             self.video_selected.emit(video, True)
 
     playlist_created = pyqtSignal(int)
+    # lessons whose progress was reset here: the one in the player starts over (it saved its place
+    # again within seconds, so the reset was undone)
+    progress_reset = pyqtSignal(list)
 
     def _on_add_videos(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -614,15 +624,13 @@ class PlaylistWidget(QFrame):
             return
             
         first_parent = Path(files[0]).parent.name or tr("My Video Course")
-        first_dir = str(Path(files[0]).parent.resolve())
+        # The course is not tied to the files' folder here: it keeps what was picked (it was tied
+        # to the first file's folder, and that folder's other videos joined it on the next
+        # opening). Picking a whole folder ties it later (database.get_playlist_folder).
         if not self.current_playlist_id:
-            self.current_playlist_id = database.create_playlist(first_parent, first_dir, unique_title=True)
+            self.current_playlist_id = database.create_playlist(first_parent, None, unique_title=True)
             self.playlist_created.emit(self.current_playlist_id)
-        else:
-            curr_folder = database.get_playlist_folder(self.current_playlist_id)
-            if not curr_folder:
-                database.set_playlist_folder(self.current_playlist_id, first_dir)
-            
+
         added = database.add_videos_to_playlist(self.current_playlist_id, files)
         self.refresh_list()
 
@@ -661,7 +669,8 @@ class PlaylistWidget(QFrame):
             self.playlist_created.emit(target)
         database.set_playlist_folder(self.current_playlist_id, folder_path)
 
-        added = database.add_videos_to_playlist(self.current_playlist_id, video_files)
+        # (the course's own folder read again: lessons removed from it stay out)
+        added = database.add_videos_to_playlist(self.current_playlist_id, video_files, keep_removed_out=True)
         self.refresh_list()
 
     def _course_for_folder(self, folder_path: str):
@@ -733,6 +742,7 @@ class PlaylistWidget(QFrame):
         if DarkMessageBox.confirm_danger(self, tr("Reset Lesson Progress"), text, tr("Reset Progress")):
             database.reset_video_progress(video['id'])
             self.refresh_list()
+            self.progress_reset.emit([video['id']])
 
     def _confirm_remove_lesson(self, video: dict):
         """Removing a lesson deletes its progress and notes from the library (the file stays)."""
@@ -743,7 +753,8 @@ class PlaylistWidget(QFrame):
                        "is saved first (⚙️ Settings → Restore Backup… brings it back).").format(count=n_notes)
         else:
             text += tr("Its progress is removed too (it has no notes).")
-        text += "\n\n" + tr("The video file on disk is not touched.")
+        text += "\n\n" + tr("The video file on disk is not touched. It stays out of this course; "
+                             "+ Add Videos brings it back.")
         if not DarkMessageBox.confirm_danger(self, tr("Remove Lesson"), text, tr("Remove Lesson")):
             return
         if n_notes and not take_safety_backup(self, "pre_remove_lesson", tr("Remove Lesson")):

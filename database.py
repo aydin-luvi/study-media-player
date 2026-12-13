@@ -18,6 +18,7 @@ from config import (
     natural_sort_key, format_time,
 )
 from i18n import tr, tr_later
+import notebook_links
 
 # Made by initialize(), not on import: importing this module (tools do) creates nothing, and a
 # folder that cannot be made is reported in the start-up error dialog instead of a traceback.
@@ -30,7 +31,9 @@ MAX_RESTORE_DB_BYTES = 2 * 1024 ** 3      # refuse absurd/zip-bomb restores
 MAX_RESTORE_IMAGE_BYTES = 200 * 1024 ** 2
 MAX_EMBED_IMAGE_BYTES = 50 * 1024 ** 2
 
-_MD_IMAGE_RE = re.compile(r'!\[([^\]]*)\]\(([^)\n]+)\)')
+# Picture links in notebook Markdown: group 1 the alt text, group 2 the target as stored (a plain
+# path, <path> or a file URL; notebook_links.local_path() reads every form)
+_MD_IMAGE_RE = notebook_links.IMAGE_LINK_RE
 
 
 # --- Connections -------------------------------------------------------------
@@ -1109,16 +1112,57 @@ def get_playlist_folder(playlist_id: int) -> str:
     if folder and _is_local_absolute(folder) and os.path.isdir(folder):
         return folder
 
-    for v in get_videos(playlist_id):
+    lessons = get_videos(playlist_id)
+    for v in lessons:
         fp = v["file_path"]
         if not _is_local_absolute(fp):
             continue
         parent = os.path.dirname(fp)
         if parent and os.path.isdir(parent):
             derived_folder = str(Path(parent).resolve())
+            # Only a course that holds the whole folder (every video and audio file in it, apart
+            # from lessons removed from the course) follows it from now on. A course built by
+            # hand from a few files (+ Add Videos) was tied to its first file's folder, and every
+            # other video there joined it the next time it was opened.
+            if not _holds_whole_folder(playlist_id, derived_folder, lessons):
+                return ""
             set_playlist_folder(playlist_id, derived_folder)
             return derived_folder
     return ""
+
+
+def _holds_whole_folder(playlist_id: int, folder: str, lessons: list) -> bool:
+    """True when every media file directly in `folder` is a lesson of the course (or one the
+    user removed from it)."""
+    have = {_lesson_path_key(str(Path(v["file_path"]).resolve())) for v in lessons
+            if _is_local_absolute(v["file_path"])}
+    with get_connection() as conn:
+        removed = _removed_lessons(conn, playlist_id)
+    try:
+        names = [e for e in os.scandir(folder) if e.is_file() and Path(e.name).suffix.lower() in SUPPORTED_EXTENSIONS]
+    except OSError:
+        return False
+    for entry in names:
+        path = str(Path(entry.path).resolve())
+        if _lesson_path_key(path) not in have and not (_removal_keys(path, "") & removed):
+            return False
+    return True
+
+
+def _folder_key(folder: str) -> str:
+    return unicodedata.normalize("NFC", os.path.normcase(os.path.normpath(os.path.abspath(folder))))
+
+
+def course_for_folder(folder: str):
+    """The id of the course whose folder is `folder` (written differently counts too), or None."""
+    if not folder:
+        return None
+    wanted = _folder_key(folder)
+    for p in get_all_playlists():
+        fp = p.get("folder_path")
+        if fp and _is_local_absolute(fp) and _folder_key(fp) == wanted:
+            return p["id"]
+    return None
 
 
 def _scan_media_files(folder_path: str) -> list[str]:
@@ -1132,7 +1176,8 @@ def _scan_media_files(folder_path: str) -> list[str]:
 
 def sync_playlist_from_folder(playlist_id: int) -> tuple[int, str]:
     """
-    Scans the bound folder for this playlist and adds any newly added video files.
+    Scans the bound folder for this playlist and adds any newly added video files (not the ones
+    the user removed from the course).
     Preserves all existing watch progress, timestamps, study notes, and bookmarks.
     Returns (added_count, folder_path).
     """
@@ -1144,8 +1189,45 @@ def sync_playlist_from_folder(playlist_id: int) -> tuple[int, str]:
     if not discovered_files:
         return 0, folder_path
 
-    added_count = add_videos_to_playlist(playlist_id, discovered_files)
+    added_count = add_videos_to_playlist(playlist_id, discovered_files, keep_removed_out=True)
     return added_count, folder_path
+
+
+# Lessons the user removed from a course stay out of it when its folder is read again (opening the
+# course, Sync, importing the folder): they used to come back the next time the course was opened.
+# Adding the file by hand (Add Videos, opening that file) brings it back. Stored per course as the
+# path inside the course folder (so it holds after the course was moved to another drive) and the
+# full path.
+REMOVED_LESSONS_SETTING = "removed_lessons:{}"
+
+
+def _removal_keys(path: str, course_folder: str) -> set:
+    keys = {"path:" + _lesson_path_key(path)}
+    if course_folder:
+        root = _lesson_path_key(course_folder).rstrip("/") + "/"
+        full = _lesson_path_key(path)
+        if full.startswith(root):
+            keys.add("in:" + full[len(root):])
+    return keys
+
+
+def _removed_lessons(conn, playlist_id: int) -> set:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?",
+                       (REMOVED_LESSONS_SETTING.format(int(playlist_id)),)).fetchone()
+    try:
+        keys = json.loads(row[0]) if row and row[0] else []
+    except ValueError:
+        keys = []
+    return {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()
+
+
+def _store_removed_lessons(conn, playlist_id: int, keys: set):
+    key = REMOVED_LESSONS_SETTING.format(int(playlist_id))
+    if keys:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                     (key, json.dumps(sorted(keys), ensure_ascii=False)))
+    else:
+        conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
 
 def relocate_playlist(playlist_id: int, new_folder: str) -> dict:
@@ -1207,7 +1289,11 @@ def relocate_playlist(playlist_id: int, new_folder: str) -> dict:
             conn.execute("UPDATE videos SET file_path = ? WHERE id = ?", (candidate, r["id"]))
             result["relinked"] += 1
 
-        conn.execute("UPDATE playlists SET folder_path = ? WHERE id = ?", (new_folder, playlist_id))
+        # The course's folder changes only when lessons were found there. A folder chosen by
+        # mistake (nothing matched) used to become the course's folder anyway: the next time the
+        # course opened, its folder was read and every video in it joined the course.
+        if result["relinked"]:
+            conn.execute("UPDATE playlists SET folder_path = ? WHERE id = ?", (new_folder, playlist_id))
     return result
 
 
@@ -1501,12 +1587,16 @@ def merge_courses(source_id: int, target_id: int, remove_source: bool = True) ->
 
 # --- Video Operations ---
 
-def add_videos_to_playlist(playlist_id: int, file_paths: list) -> int:
-    """Adds a batch of video paths to a playlist with natural sort order."""
+def add_videos_to_playlist(playlist_id: int, file_paths: list, keep_removed_out: bool = False) -> int:
+    """Adds a batch of video paths to a playlist with natural sort order. Files the user chose
+    themselves are added even if they were removed from the course before (and no longer count
+    as removed); with `keep_removed_out` (a folder read again) removed lessons stay out."""
     if not file_paths:
         return 0
 
-    sorted_paths = sorted(file_paths, key=lambda p: natural_sort_key(Path(p).name))
+    # Folder by folder, each in natural order ("Section 2/01 Setup" after "Section 1/12 Summary"):
+    # sorting by the file name alone interleaved a course whose sections each start at "01"
+    sorted_paths = sorted(file_paths, key=lambda p: [natural_sort_key(part) for part in Path(p).parts])
 
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -1514,10 +1604,20 @@ def add_videos_to_playlist(playlist_id: int, file_paths: list) -> int:
             "SELECT COALESCE(MAX(sort_order), 0) FROM videos WHERE playlist_id = ?", (playlist_id,)
         ).fetchone()
         max_order = row[0] if row else 0
+        removed = _removed_lessons(conn, playlist_id)
+        folder_row = conn.execute("SELECT folder_path FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        course_folder = (folder_row[0] or "") if folder_row else ""
+        still_removed = set(removed)
 
         added_count = 0
         for p in sorted_paths:
             path_obj = Path(p)
+            if removed:
+                keys = _removal_keys(str(path_obj.resolve()), course_folder)
+                if keys & removed:
+                    if keep_removed_out:
+                        continue
+                    still_removed -= keys
             max_order += 1
             try:
                 cursor.execute("""
@@ -1529,6 +1629,8 @@ def add_videos_to_playlist(playlist_id: int, file_paths: list) -> int:
                     added_count += 1
             except sqlite3.Error as e:
                 print(f"[Add Video Warning] {p}: {e}")
+        if still_removed != removed:
+            _store_removed_lessons(conn, playlist_id, still_removed)
         return added_count
 
 
@@ -1723,8 +1825,16 @@ def reset_playlist_progress(playlist_id: int):
 
 
 def delete_video_from_playlist(video_id: int):
+    """Removes a lesson (its progress and notes) from its course; the file stays on disk and stays
+    out of the course when its folder is read again (REMOVED_LESSONS_SETTING)."""
     with get_connection() as conn:
+        row = conn.execute("SELECT v.playlist_id, v.file_path, p.folder_path FROM videos v "
+                           "JOIN playlists p ON p.id = v.playlist_id WHERE v.id = ?", (video_id,)).fetchone()
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+        if row is not None:
+            removed = _removed_lessons(conn, row["playlist_id"])
+            _store_removed_lessons(conn, row["playlist_id"],
+                                   removed | _removal_keys(row["file_path"], row["folder_path"] or ""))
 
 
 def get_playlist_stats(playlist_id: int) -> dict:
@@ -1782,7 +1892,7 @@ def resolve_snapshot_path(path: str) -> str | None:
     """
     if not path or not isinstance(path, str):
         return None
-    p = path.strip()
+    p = notebook_links.local_path(path)       # a notebook's link target may be a file URL
     if not p or p.startswith("#"):
         return None
     filename = _basename(p)
@@ -1868,22 +1978,43 @@ def resolve_all_snapshot_paths(path_str: str) -> list[str]:
     return resolved
 
 
+# A picture link that Qt's editor kept as text: its target had a space (every Mac: "Application
+# Support"; C:/Users/student name), so Markdown did not read it as a picture, and Qt saved it back
+# escaped ("\![...](...)") and wrapped at a space (a line break inside the path).
+# The target of such a text: an absolute path up to a picture file's extension, over single line
+# breaks, through brackets of folder names ("Library (2)/"), never into another link. A span
+# that is not one file (text after a link to something else) finds no file and stays as it is.
+_IMAGE_SUFFIXES = "|".join(sorted(re.escape(e.lstrip(".")) for e in IMAGE_EXTENSIONS))
+_TEXT_IMAGE_LINK_RE = re.compile(
+    r'\\?!\[([^\]\n]*)\]\('
+    r'((?:/|[A-Za-z]:[/\\]|file:)(?:(?!\]\(|!\[)[^\n]|\n(?![ \t]*\n))*?\.(?:' + _IMAGE_SUFFIXES + r')'
+    r'|<[^>\n]*>|[^)\n]+)\)', re.IGNORECASE)
+
+
 def localize_notebook_markdown(text: str) -> str:
-    """Rewrites notebook image links that point to missing files (e.g. Windows paths after a
-    migration) to the matching local snapshot, so screenshots keep displaying."""
+    """The notebook's Markdown ready for display: each picture link points to the local file
+    (a Windows path after a migration, a moved library: the matching picture in the library)
+    and is written so that Markdown reads it (notebook_links.image_link_target: a path with a
+    space becomes a file URL). Links that earlier versions turned into text are pictures again."""
     if not text:
         return text or ""
 
     def _fix(m):
-        alt, target = m.group(1), m.group(2).strip()
+        alt, target = m.group(1), notebook_links.local_path(m.group(2))
+        if "\n" in target:                       # wrapped by Qt where the path had a space
+            target = re.sub(r"[ \t]*\n[ \t]*", " ", target)
         if _is_local_absolute(target) and picture_reference_allowed(target) and os.path.isfile(target):
+            fixed = notebook_links.image_link(target, alt)
+        else:
+            resolved = resolve_snapshot_path(target)
+            if not resolved:
+                return m.group(0)                 # not a picture of this library: left as written
+            fixed = notebook_links.image_link(Path(resolved).as_posix(), alt)
+        if fixed == m.group(0):
             return m.group(0)
-        resolved = resolve_snapshot_path(target)
-        if resolved:
-            return f"![{alt}]({Path(resolved).as_posix()})"
-        return m.group(0)
+        return fixed
 
-    return _MD_IMAGE_RE.sub(_fix, text)
+    return _TEXT_IMAGE_LINK_RE.sub(_fix, text)
 
 
 def add_snapshot_to_note(note_id: int, new_snapshot_path: str) -> bool:
@@ -2271,10 +2402,14 @@ def get_continue_lesson(playlist_id: int = None):
             return None
         last = dict(row)
         if _watched_to_the_end(last):
-            nxt = conn.execute(
+            following = [dict(r) for r in conn.execute(
                 "SELECT * FROM videos WHERE playlist_id = ? AND (sort_order > ? OR (sort_order = ? AND id > ?)) "
-                "ORDER BY sort_order, id LIMIT 1",
-                (last["playlist_id"], last["sort_order"], last["sort_order"], last["id"])).fetchone()
+                "ORDER BY sort_order, id",
+                (last["playlist_id"], last["sort_order"], last["sort_order"], last["id"]))]
+            # the next lesson whose file is here (as Next and autoplay choose); the next one when
+            # none is, so the start screen says why it cannot be played
+            nxt = next((v for v in following if _is_local_absolute(v["file_path"])
+                        and os.path.isfile(v["file_path"])), following[0] if following else None)
             if nxt is not None:
                 return dict(nxt, continue_reason="next")
         return dict(last, continue_reason="last")
@@ -2521,7 +2656,7 @@ def export_course_notes_to_wiki_markdown(playlist_id: int, target_dir: str = Non
     folder.mkdir(parents=True, exist_ok=True)
     course_nb = get_course_notebook(playlist_id)
     nb_lines = (localize_notebook_markdown(course_nb.strip()).splitlines()
-                if course_nb and course_nb.strip() else ['No course overview notes added yet.'])
+                if course_nb and course_nb.strip() else [tr("No course overview notes added yet.")])
     idx_lines = [
         "---",
         f"title: {json.dumps(playlist['title'], ensure_ascii=False)}",
@@ -2585,7 +2720,9 @@ def _tags_html(tags: str, classify: bool = False) -> str:
 
 
 def _notebook_markdown_to_html(md_text: str) -> str:
-    """Escapes notebook text and inlines its screenshot links as embedded images."""
+    """Escapes notebook text and inlines its screenshot links as embedded images (read as the
+    editor reads them: localize_notebook_markdown)."""
+    md_text = localize_notebook_markdown(md_text or "")
     parts = []
     last = 0
     for m in _MD_IMAGE_RE.finditer(md_text):
@@ -2744,8 +2881,12 @@ def export_course_study_guide_markdown(playlist_id: int, target_file: str = None
 
 
 def _picture_names_only(md_text: str) -> str:
-    """Notebook Markdown with each picture link reduced to the file name (no folders)."""
-    return _MD_IMAGE_RE.sub(lambda m: f"![{m.group(1)}]({_basename(m.group(2).strip())})", md_text or "")
+    """Notebook Markdown with each picture link reduced to the file name (no folders). The links
+    are read as the editor reads them first (localize_notebook_markdown): a raw path with a space
+    or a bracket otherwise left part of the folder in the export."""
+    return _MD_IMAGE_RE.sub(
+        lambda m: f"![{m.group(1)}]({_basename(notebook_links.local_path(m.group(2)))})",
+        localize_notebook_markdown(md_text or ""))
 
 
 def export_course_to_json(playlist_id: int, target_file: str = None, include_base64: bool = True) -> str:
@@ -2764,8 +2905,8 @@ def export_course_to_json(playlist_id: int, target_file: str = None, include_bas
     notebook_pictures = {}
     if include_base64:
         for _title, text in books:
-            for m in _MD_IMAGE_RE.finditer(text):
-                name = _basename(m.group(2).strip())
+            for m in _MD_IMAGE_RE.finditer(localize_notebook_markdown(text)):
+                name = _basename(notebook_links.local_path(m.group(2)))
                 if name not in notebook_pictures:
                     uri = snapshot_to_base64_data_uri(m.group(2).strip())
                     if uri:

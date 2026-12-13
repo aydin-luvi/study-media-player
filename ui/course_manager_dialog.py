@@ -20,6 +20,7 @@ class CourseManagerDialog(QDialog):
     """
     course_selected = pyqtSignal(int)
     courses_updated = pyqtSignal()
+    progress_reset = pyqtSignal(list)      # lesson ids whose progress was reset
     courses_merged = pyqtSignal(dict)   # database.merge_courses() result
 
     def __init__(self, parent=None, active_playlist_id=None, before_change=None):
@@ -389,16 +390,19 @@ class CourseManagerDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, tr("Select the Folder Where This Course's Videos Are Now"))
         if not folder:
             return
+        if self._before_change:
+            self._before_change()          # the lesson's place and notebook typing go into the backup
         res = database.relocate_playlist(p_id, folder)
         self._load_courses()
         self.courses_updated.emit()
-        DarkMessageBox.information(
-            self, tr("Relocate Folder"),
-            tr("Re-linked: {relinked}   Already OK: {already_ok}\nStill missing: {missing}   Skipped "
-               "(duplicate with notes): {conflicts}\n\nA backup of your study database was taken "
-               "before re-linking.").format(relinked=res['relinked'], already_ok=res['already_ok'],
-                                            missing=res['missing'], conflicts=res['conflicts'])
-        )
+        text = tr("Re-linked: {relinked}   Already OK: {already_ok}\nStill missing: {missing}   Skipped "
+                  "(duplicate with notes): {conflicts}\n\nA backup of your study database was taken "
+                  "before re-linking.").format(relinked=res['relinked'], already_ok=res['already_ok'],
+                                               missing=res['missing'], conflicts=res['conflicts'])
+        if not res["relinked"] and res["missing"]:
+            text += "\n\n" + tr("None of the missing lessons is in that folder, so the course keeps its "
+                                 "folder. Choose the folder that holds the course's videos.")
+        DarkMessageBox.information(self, tr("Relocate Folder"), text)
 
     def _on_open_selected(self):
         p_id = self._get_selected_playlist_id()
@@ -418,7 +422,20 @@ class CourseManagerDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, tr("Select Folder Containing Video Lectures"))
         if not folder:
             return
-            
+        # A folder that already is a course opens that course (it used to become a second course
+        # of the same videos, "Week 1 (2)", splitting progress and notes between the two)
+        existing = database.course_for_folder(folder)
+        if existing:
+            added, _ = database.sync_playlist_from_folder(existing)
+            self.active_playlist_id = existing
+            self._load_courses()
+            self.courses_updated.emit()
+            title = (database.get_playlist(existing) or {}).get("title", "")
+            DarkMessageBox.information(self, tr("Import Complete"), tr(
+                "This folder already is the course “{title}”; {count} new video(s) were added to it.").format(
+                    title=title, count=added))
+            return
+
         new_id = database.create_playlist(Path(folder).name or tr("New Imported Course"), folder,
                                           unique_title=True)
         folder_name = database.get_playlist(new_id)["title"]
@@ -489,12 +506,16 @@ class CourseManagerDialog(QDialog):
                tr("A safety backup is saved first (⚙️ Settings → Restore Backup… brings it back)."))
         if not DarkMessageBox.confirm_danger(self, tr("Reset Course Progress"), msg, action):
             return
+        if self._before_change:
+            self._before_change()          # the safety backup includes the last seconds of study
         if not take_safety_backup(self, "pre_reset", tr("Reset Course Progress")):
             return
+        lessons = [v["id"] for p_id in selected_ids for v in database.get_videos(p_id)]
         for p_id in selected_ids:
             database.reset_playlist_progress(p_id)
         self._load_courses()
         self.courses_updated.emit()
+        self.progress_reset.emit(lessons)
 
     def _on_delete_course(self):
         selected_ids = self._get_selected_playlist_ids()
@@ -519,6 +540,8 @@ class CourseManagerDialog(QDialog):
         confirm_text = word if (notes or books) else None
         if not DarkMessageBox.confirm_danger(self, tr("Delete Course"), msg, action, confirm_text):
             return
+        if self._before_change:
+            self._before_change()          # notebook typing and the lesson's place go into the backup
         if not take_safety_backup(self, "pre_delete_course", tr("Delete Course")):
             return
         for p_id in selected_ids:

@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from i18n import tr
+import notebook_links
 
 APP_FOLDER = "StudyMediaPlayer"
 POINTER_FILE = "library_location.json"
@@ -489,7 +490,8 @@ def _copy_database(src_db: Path, dst_db: Path, on_bytes, cancelled) -> dict:
     return source_counts
 
 
-_MD_IMAGE_RE = re.compile(r'(!\[[^\]]*\]\()([^)\n]+)(\))')
+# A notebook's picture link, split into "![alt](", the target as stored, ")" (notebook_links)
+_MD_IMAGE_RE = re.compile(r'(!\[[^\]\n]*\]\()(<[^>\n]*>|[^)\n]+)(\))')
 
 
 def _relocate_path(value: str, old_dirs: list[str], new_dir: Path):
@@ -538,11 +540,12 @@ def rewrite_snapshot_paths(db_path: Path, old_root: Path, new_root: Path) -> int
                 count = [0]
 
                 def fix(m):
-                    moved = _relocate_path(m.group(2), old_dirs, new_dir)
+                    moved = _relocate_path(notebook_links.local_path(m.group(2)), old_dirs, new_dir)
                     if moved is None:
                         return m.group(0)
                     count[0] += 1
-                    return m.group(1) + Path(moved).as_posix() + m.group(3)
+                    # a new folder with a space (or a bracket) is written as a file URL
+                    return m.group(1) + notebook_links.image_link_target(Path(moved).as_posix()) + m.group(3)
                 new_text = _MD_IMAGE_RE.sub(fix, text or "")
                 if count[0]:
                     conn.execute(f"UPDATE {table} SET note_text = ? WHERE id = ?", (new_text, row_id))

@@ -284,8 +284,9 @@ klasörüne koyar (sorduktan sonra).
 2. **İzleyin.** Bir derse çift tıklayın. `Boşluk` duraklatır, `J`/`L` 10 saniye geri/ileri atlar,
    `F` tam ekrandır, `Esc` tam ekrandan çıkar. Denetimlerdeki hız düğmesi (`1×`) hızı değiştirir.
 3. **Not yazın.** Not panelini açmak için `N`'ye basın (ya da **📝 Notlar (N)**'ye tıklayın).
-   Kutuya yazın ve `Ctrl+Enter`'a basın: not, dersin o anki zamanıyla kaydedilir. Sonradan o ana
-   dönmek için nottaki zamana tıklayın.
+   Kutuya yazın ve `Ctrl+Enter`'a basın: not, dersin yazmaya başladığınız anına kaydedilir
+   (şu anki anı almak için kutunun üstündeki zamana tıklayın). Sonradan o ana dönmek için
+   nottaki zamana tıklayın.
 4. **Slayt yakalayın.** Ders saklamak istediğiniz slaytı gösterirken `Alt+S`'ye basın. Bir nota
    eklenir; **✏️ Çiz & İşaretle** üzerine işaret koymanızı sağlar.
 5. **Defter tutun.** Not panelinde daha uzun kurs notları için **📌 Defter**'i açın. Ya da
@@ -318,8 +319,8 @@ Ses: MP3, M4A, AAC, FLAC, WAV, OGG, Opus, WMA. Bunları VLC motoruyla oynatır. 
 harici bir sürücüdeki ya da bir ağ klasöründeki dosyaları oynatır; web sitelerinden akış yapmaz.
 
 **Bir videonun tam bir anında nasıl not yazarım?**
-`N`'ye basın, notu yazın ve `Ctrl+Enter`'a basın: dersin zamanıyla kaydedilir. Sonradan geri
-dönmek için o zamana tıklayın. `Alt+S` ekrandaki slaytı ekler.
+`N`'ye basın, notu yazın ve `Ctrl+Enter`'a basın: yazmaya başladığınız ana kaydedilir. Sonradan
+geri dönmek için o zamana tıklayın. `Alt+S` ekrandaki slaytı ekler.
 
 **Bir dersi ses tuhaflaşmadan hızlandırabilir miyim?**
 Evet, 0.25×'ten 4×'e kadar; ses normal tonunu korur. `1×` düğmesine tıklayın ya da izlerken

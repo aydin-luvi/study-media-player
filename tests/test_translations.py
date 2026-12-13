@@ -4,9 +4,12 @@ Every text the program wraps in tr() has a Turkish version with the same {placeh
 runs at import time; the language follows the setting, STUDY_PLAYER_LANGUAGE and the computer;
 dates use the player's month names; and the main windows built in Turkish show no English text
 that has a translation (a text shown without tr() would show up there)."""
+import os
 import re
 import sys
 from datetime import datetime
+
+import pytest
 
 from PyQt6.QtWidgets import (QAbstractButton, QComboBox, QGroupBox, QLabel, QLineEdit, QMenu,
                              QPlainTextEdit, QTextEdit, QWidget)
@@ -23,6 +26,10 @@ def test_every_text_has_a_turkish_version():
     r = translations.report("tr")
     print(len(r["texts"]), "texts")
     assert r["mistakes"] == [], r["mistakes"]
+    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        # Someone else's proposed change: they write their texts in English only (CONTRIBUTING.md).
+        # The Turkish versions are added before it goes into main, whose own run checks them.
+        pytest.skip("pull request: new texts need no Turkish version yet")
     assert r["missing"] == [], r["missing"][:20]
     assert r["unused"] == [], r["unused"][:20]
     table = translations.load("tr")

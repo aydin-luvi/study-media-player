@@ -8,20 +8,27 @@ from PyQt6.QtGui import QPixmap, QKeySequence, QShortcut
 
 from config import format_time
 import database
-from ui.custom_dialogs import DarkMessageBox
+from ui.custom_dialogs import DarkMessageBox, export_start_path
 from ui import notebooks
 from ui.notebooks import NotebookPanel
 from ui.responsive_layouts import VerticalListLayout, vertical_only
 from ui.snapshot_editor_dialog import SnapshotEditorDialog
 from ui.smart_notes_workspace import (
-    ImageViewerDialog, NoteCardList, NoteCardWidget, export_course_document_with_dialog
+    ImageViewerDialog, NoteCardList, NoteCardWidget, NoteMoment, export_course_document_with_dialog
 )
 from i18n import tr
 
 def save_note_or_explain(parent, video_id, time_ms, text, snapshot_path, tags) -> bool:
-    """Saves a note; when its lesson is no longer in the library (removed meanwhile) or the
-    database refuses it, says so instead of losing the typed text silently."""
+    """Saves a note; when no lesson is open, its lesson is no longer in the library (removed
+    meanwhile) or the database refuses it, says so instead of losing the typed text silently."""
     import sqlite3
+    if not video_id:
+        # Save did nothing at all here (the Notes Hub opened without a lesson, a course chosen
+        # in the header): the text just stayed in the box
+        DarkMessageBox.information(
+            parent, tr("Note Not Saved"),
+            tr("A note belongs to a moment of a lesson: open a lesson first (your text stays in the box)."))
+        return False
     try:
         database.add_note(video_id, time_ms, text, snapshot_path=snapshot_path, tags=tags)
         return True
@@ -46,6 +53,10 @@ class NotesWidget(QFrame):
     close_requested = pyqtSignal()
     capture_snapshot_requested = pyqtSignal()
     add_snapshot_for_note_requested = pyqtSignal(int) # note_id
+    # The Notes Hub shows the same notes and the same captured slide: MainWindow passes these on
+    # (a slide saved with a note here stayed waiting in the Hub's composer and was saved again)
+    notes_changed = pyqtSignal()
+    staged_snapshot_changed = pyqtSignal(object)     # the slide waiting in the composer, or None
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -243,16 +254,9 @@ class NotesWidget(QFrame):
         comp_tools = QHBoxLayout()
         comp_tools.setSpacing(6)
 
-        self.ts_label = QLabel(tr("⏱️ Bookmark: 00:00"))
-        self.ts_label.setStyleSheet("""
-            background-color: #0D1117;
-            color: #58A6FF;
-            font-weight: bold;
-            font-size: 11px;
-            border: 1px solid #1F6FEB;
-            border-radius: 4px;
-            padding: 3px 8px;
-        """)
+        self.ts_label = QPushButton()
+        self.moment = NoteMoment(self.ts_label, lambda ms: tr("⏱️ Bookmark: {format_time}").format(
+            format_time=format_time(ms)))
         comp_tools.addWidget(self.ts_label)
 
         comp_tools.addStretch()
@@ -308,7 +312,7 @@ class NotesWidget(QFrame):
         rem_btn = QPushButton("✕")
         rem_btn.setToolTip(tr("Remove snapshot"))
         rem_btn.setStyleSheet("color: #FF7B72; font-weight: bold; background: transparent; border: none; font-size: 12px;")
-        rem_btn.clicked.connect(self._clear_staged_snapshot)
+        rem_btn.clicked.connect(self._discard_staged_snapshot)
         sp_layout.addWidget(rem_btn)
         sp_layout.addStretch()
         self.snap_preview.setVisible(False)
@@ -332,6 +336,7 @@ class NotesWidget(QFrame):
             }
         """)
         input_layout.addWidget(self.note_edit)
+        self.note_edit.textChanged.connect(self._on_note_text_changed)
         for seq in ("Ctrl+Return", "Ctrl+Enter"):
             sc = QShortcut(QKeySequence(seq), self.note_edit, self._on_save_note)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -486,6 +491,7 @@ class NotesWidget(QFrame):
     def set_video(self, video_id: int, playlist_id: int = None):
         self.flush_pending_saves()
         self.current_video_id = video_id
+        self.moment.follow(video_id=video_id)
         if playlist_id:
             self.current_playlist_id = playlist_id
         elif video_id:
@@ -498,10 +504,17 @@ class NotesWidget(QFrame):
 
     def set_current_time(self, time_ms: int):
         self.current_time_ms = time_ms
-        self.ts_label.setText(tr("⏱️ Bookmark: {format_time}").format(format_time=format_time(time_ms)))
+        self.moment.follow(ms=time_ms)
+
+    def _on_note_text_changed(self):
+        if self.note_edit.toPlainText().strip():
+            self.moment.pin()
+        elif not self.staged_snapshot_path:
+            self.moment.unpin()
 
     def set_staged_snapshot(self, snapshot_path: str):
         if snapshot_path and os.path.exists(snapshot_path):
+            self.moment.pin()                  # the note is about the captured moment
             self.staged_snapshot_path = snapshot_path
             pix = QPixmap(snapshot_path)
             self.snap_img.setPixmap(pix.scaled(85, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -510,6 +523,13 @@ class NotesWidget(QFrame):
     def _clear_staged_snapshot(self):
         self.staged_snapshot_path = None
         self.snap_preview.setVisible(False)
+        if not self.note_edit.toPlainText().strip():
+            self.moment.unpin()
+
+    def _discard_staged_snapshot(self):
+        """✕ on the waiting slide: gone from both composers."""
+        self._clear_staged_snapshot()
+        self.staged_snapshot_changed.emit(None)
 
     def refresh_notes(self):
         is_timeline = (getattr(self, 'active_tab_idx', 0) == 1)
@@ -555,7 +575,7 @@ class NotesWidget(QFrame):
         card.seek_requested.connect(self.seek_requested.emit)
         card.play_video_requested.connect(self.play_video_requested.emit)
         card.delete_requested.connect(self._on_delete_note)
-        card.note_updated.connect(self.refresh_notes)
+        card.note_updated.connect(self._on_card_changed)
         card.copy_to_notebook_requested.connect(lambda _: self._reload_course_note())
         card.add_snapshot_requested.connect(self.add_snapshot_for_note_requested.emit)
         return card
@@ -568,6 +588,10 @@ class NotesWidget(QFrame):
         dlg.exec()
         self.refresh_notes()
 
+    def _on_card_changed(self, *_):
+        self.refresh_notes()
+        self.notes_changed.emit()
+
     def _open_staged_editor(self):
         if not self.staged_snapshot_path or not os.path.exists(self.staged_snapshot_path):
             return
@@ -577,6 +601,7 @@ class NotesWidget(QFrame):
             QPixmapCache.clear()
             pix = QPixmap(self.staged_snapshot_path)
             self.snap_img.setPixmap(pix.scaled(85, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.staged_snapshot_changed.emit(self.staged_snapshot_path)     # its thumbnail there too
 
     def _open_item_editor(self, path: str):
         if not path or not os.path.exists(path):
@@ -596,24 +621,28 @@ class NotesWidget(QFrame):
             self.tag_edit.setText(tag_str)
 
     def _on_save_note(self):
-        if not self.current_video_id:
-            return
         text = self.note_edit.toPlainText().strip()
         if not text and not self.staged_snapshot_path:
             return                     # a slide alone is a note; an empty form is not
         tags = self.tag_edit.text().strip()
-        if not save_note_or_explain(self, self.current_video_id, self.current_time_ms, text,
-                                    self.staged_snapshot_path, tags):
+        video_id, time_ms = self.moment.video_and_time()
+        if not save_note_or_explain(self, video_id, time_ms, text, self.staged_snapshot_path, tags):
             return                     # the text stays in the box
         self.note_edit.clear()
         self.tag_edit.clear()
+        had_slide = self.staged_snapshot_path is not None
         self._clear_staged_snapshot()
+        self.moment.unpin()
         self.refresh_notes()
+        if had_slide:
+            self.staged_snapshot_changed.emit(None)    # saved with this note: not waiting any more
+        self.notes_changed.emit()
 
     def _on_delete_note(self, note_id: int):
         database.delete_note(note_id)
         self.card_list.discard(note_id)
         self.refresh_notes()
+        self.notes_changed.emit()
 
     def _on_copy_notes(self):
         if not self.current_video_id:
@@ -626,7 +655,7 @@ class NotesWidget(QFrame):
     def _on_export_wiki_markdown(self):
         if not self.current_video_id:
             return
-        folder = QFileDialog.getExistingDirectory(self, tr("Choose the Folder of Your Markdown Notes"))
+        folder = QFileDialog.getExistingDirectory(self, tr("Choose the Folder of Your Markdown Notes"), export_start_path())
         if folder:
             out_path = database.export_notes_to_wiki_markdown(self.current_video_id, folder)
             DarkMessageBox.information(self, tr("Export Complete"), tr("🔮 Notes exported to:\n{out_path}").format(
@@ -635,7 +664,7 @@ class NotesWidget(QFrame):
     def _on_export_flashcards(self):
         if not self.current_video_id:
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save Flashcards"), "study_flashcards.tsv", tr("TSV (*.tsv)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save Flashcards"), export_start_path("study_flashcards.tsv"), tr("TSV (*.tsv)"))
         if file_path:
             database.export_notes_to_flashcards_tsv(self.current_video_id, file_path)
             DarkMessageBox.information(self, tr("Export Complete"), tr("📇 Flashcards exported to:\n"
@@ -647,7 +676,7 @@ class NotesWidget(QFrame):
     def _on_export_markdown(self):
         if not self.current_video_id:
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save Markdown"), "study_notes.md", tr("Markdown (*.md)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save Markdown"), export_start_path("study_notes.md"), tr("Markdown (*.md)"))
         if file_path:
             md = database.export_notes_to_markdown(self.current_video_id)
             with open(file_path, "w", encoding="utf-8") as f:
@@ -666,7 +695,7 @@ class NotesWidget(QFrame):
         if not self.current_playlist_id:
             DarkMessageBox.warning(self, tr("No Course Playlist"), tr("Please select or open a course playlist to export the entire course study guide."))
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (Markdown)"), "course_study_guide.md", tr("Markdown (*.md)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (Markdown)"), export_start_path("course_study_guide.md"), tr("Markdown (*.md)"))
         if file_path:
             out_path = database.export_course_study_guide_markdown(self.current_playlist_id, file_path)
             DarkMessageBox.information(self, tr("Export Complete"), tr("📚 Course Study Guide exported "
@@ -677,7 +706,7 @@ class NotesWidget(QFrame):
         if not self.current_playlist_id:
             DarkMessageBox.warning(self, tr("No Course Playlist"), tr("Please select or open a course playlist to export the entire course study guide."))
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (HTML)"), "course_study_guide.html", tr("HTML (*.html)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (HTML)"), export_start_path("course_study_guide.html"), tr("HTML (*.html)"))
         if file_path:
             out_path = database.export_course_study_guide_html(self.current_playlist_id, file_path)
             DarkMessageBox.information(self, tr("Export Complete"), tr("📑 Course Study Guide exported "
@@ -688,7 +717,7 @@ class NotesWidget(QFrame):
         if not self.current_playlist_id:
             DarkMessageBox.warning(self, tr("No Course Playlist"), tr("Please select or open a course playlist to export as JSON."))
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Notes (JSON)"), "course_notes_export.json", tr("JSON (*.json)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Notes (JSON)"), export_start_path("course_notes_export.json"), tr("JSON (*.json)"))
         if file_path:
             out_path = database.export_course_to_json(self.current_playlist_id, file_path)
             DarkMessageBox.information(self, tr("Export Complete"), tr("📦 Full Course JSON exported to:\n"

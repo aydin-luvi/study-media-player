@@ -269,8 +269,9 @@ player's folder (after asking).
 2. **Watch.** Double-click a lesson. `Space` pauses, `J`/`L` jump back/forward 10 seconds,
    `F` is fullscreen, `Esc` leaves it. The speed button (`1×`) in the controls changes the speed.
 3. **Write a note.** Press `N` (or click **📝 Notes (N)**) to open the notes panel. Type into the
-   box and press `Ctrl+Enter`: the note is saved with the current time of the lesson. Click the
-   time on a note later to jump back to that moment.
+   box and press `Ctrl+Enter`: the note is saved at the moment of the lesson where you started
+   typing (click the time above the box to take the current moment instead). Click the time on a
+   note later to jump back to that moment.
 4. **Capture a slide.** Press `Alt+S` while the lesson shows the slide you want to keep. It is
    added to a note; **✏️ Draw & Annotate** lets you mark it up.
 5. **Keep a notebook.** In the notes panel, open **📌 Notebook** for longer course notes. Or press
@@ -303,8 +304,8 @@ Audio: MP3, M4A, AAC, FLAC, WAV, OGG, Opus, WMA. It plays them with the VLC engi
 on your computer, an external drive or a network folder; it does not stream from websites.
 
 **How do I write a note at an exact moment of a video?**
-Press `N`, type the note and press `Ctrl+Enter`: it is saved with the time of the lesson. Click
-that time later to jump back. `Alt+S` adds the slide that is on screen.
+Press `N`, type the note and press `Ctrl+Enter`: it is saved at the moment where you started
+typing. Click that time later to jump back. `Alt+S` adds the slide that is on screen.
 
 **Can I speed up a lecture without the voice sounding strange?**
 Yes, from 0.25× to 4×; the voice keeps its normal pitch. Click the `1×` button, or use `]` / `[`
@@ -335,8 +336,7 @@ account.
 
 **Can I use it in another language?**
 English and Turkish are built in: the player follows your computer's language, and **⚙️ Settings
-→ 🌐 Language** switches it (it applies when the player starts again). Translations into more
-languages are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+→ 🌐 Language** switches it (it applies when the player starts again).
 
 **Where are my notes, and can I take them to another computer?**
 In your library folder ([Your data](#-your-data-where-it-is-kept-and-how-it-is-backed-up)).

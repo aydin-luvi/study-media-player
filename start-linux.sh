@@ -54,9 +54,12 @@ if [ "$PY" = python3 ] && command -v apt-get >/dev/null; then
         missing+=(libxcb-cursor0)
     fi
     # Wayland sessions: without Qt's Wayland plugin the player falls back to XWayland, which
-    # GNOME renders blurry at fractional display scales (125 %, 150 %, 175 %)
-    if [ -n "${WAYLAND_DISPLAY:-}" ] && "$PY" -c "import PyQt6.QtCore" 2>/dev/null \
-            && ! "$PY" -c "
+    # GNOME renders blurry at fractional display scales (125 %, 150 %, 175 %). python3-pyqt6
+    # does not bring it, so it is asked for together with PyQt6 on a fresh system (it used to
+    # take a second round of sudo on the next start).
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && ! "$PY" -c "import PyQt6.QtCore" 2>/dev/null; then
+        missing+=(qt6-wayland)
+    elif [ -n "${WAYLAND_DISPLAY:-}" ] && ! "$PY" -c "
 import sys
 from pathlib import Path
 from PyQt6.QtCore import QLibraryInfo

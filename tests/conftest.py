@@ -36,7 +36,10 @@ def _temp_folder(prefix: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix)).resolve()
 
 
-_SESSION_DIR = str(_temp_folder("smp_tests_"))
+# The library folder of the tests has a space and brackets in its name, as real ones do: every
+# Mac keeps it in ~/Library/Application Support, Windows in C:/Users/<name> when the name has a space. Notebook
+# pictures were broken there (2026-12-13) and no test noticed: the folder was smp_tests_xxxx.
+_SESSION_DIR = str(_temp_folder("smp tests (library) "))
 os.environ["STUDY_PLAYER_DATA_DIR"] = _SESSION_DIR
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.pop("STUDY_PLAYER_LANGUAGE", None)     # tests choose their language (English by default)

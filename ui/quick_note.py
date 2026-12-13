@@ -11,12 +11,14 @@ Windows): LibVLC draws into a native window, so the bar is a frameless tool wind
 the same split as the controls bar.
 """
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QImage, QTextCursor, QTextDocument
+from PyQt6.QtGui import QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QTextBrowser, QVBoxLayout,
                              QWidget)
 
 import database
+import notebook_links
 from ui import notebooks
+from ui.image_cache import source_size
 from i18n import tr
 
 CARD_RADIUS = 14
@@ -275,7 +277,11 @@ class QuickNoteBar(QFrame):
             fmt = cursor.charFormat()
             if fmt.isImageFormat():
                 img_fmt = fmt.toImageFormat()
-                size = QImage(img_fmt.name()).size()
+                # Only the header is read, and never of a picture on another computer: opening
+                # \\server\\share\\... offers the user's Windows sign-in to that server (the
+                # preview's loadResource refuses those already; this size check opened them)
+                path = notebook_links.local_path(img_fmt.name())
+                size = source_size(path) if database.picture_reference_allowed(path) else QSize()
                 if size.width() > 0 and size.height() > 0:
                     w = min(size.width(), max_w, int(90 * size.width() / size.height()))
                     img_fmt.setWidth(w)

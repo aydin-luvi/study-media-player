@@ -9,6 +9,7 @@ database for the study library. One code base runs on Linux (Wayland and X11), W
 | :--- | :--- |
 | `main.py` | Startup: picks the Qt backend (native Wayland / XCB), settles the library folder (`ui.library_setup.prepare_library`), single-instance guard, dependency checks, `database.initialize()`, signal handling, orderly teardown; `--check` prints what is installed |
 | `library_location.py` | Where the library folder is (standard folder per OS, or the folder named in `library_location.json`), choosing a folder, moving a library (verified copy, slide paths re-pointed, old copy retired). Standard library only, no side effects on import |
+| `notebook_links.py` | Picture links in notebooks (Markdown): written as a plain path when that is safe, as a file URL when the path has a space or a bracket (a Mac's `Application Support`, `C:/Users/student name`), read back in every stored form (`local_path`). Standard library only |
 | `single_instance.py` | One running copy per data folder: `QLockFile` + private `QLocalServer`; a later launch hands over its files and `XDG_ACTIVATION_TOKEN`, then exits |
 | `i18n.py` | The player's own texts in the user's language: `tr()` / `tr_n()` / `tr_later()`, the language chosen at startup (`STUDY_PLAYER_LANGUAGE`, the `ui_language` setting, the computer's language), month names, Qt's own translations. Standard library on import |
 | `translations/` | One JSON file per language (`tr.json`: English text → Turkish text); `tools/translations.py` lists what is missing or wrong |

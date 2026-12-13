@@ -19,6 +19,7 @@ import pytest
 
 import config
 import library_location as loc
+import notebook_links
 from conftest import HAVE_PRIVATE_DATA, PROJECT_DIR, WINDOWS_LIBRARY, dispose, process_events
 
 
@@ -259,8 +260,10 @@ def test_move_copies_and_verifies_everything_and_repoints_slides(library_folder,
     before = _file_hashes(src)
     src_counts = _counts(src / "data" / "study_player.db")
     files, size = loc.library_size(src)
-    dst = tmp_path / "chosen" / "StudyMediaPlayer"
-    (tmp_path / "chosen").mkdir()
+    # a folder name with a space and brackets (a Mac's "Application Support", "Library (2)"):
+    # notebook picture links into it must stay pictures (notebook_links)
+    dst = tmp_path / "chosen folder (2)" / "StudyMediaPlayer"
+    (tmp_path / "chosen folder (2)").mkdir()
     calls = []
     report = loc.move_library(src, dst, progress=lambda d, t, n: calls.append((d, t)))
     print(f"\nmoved {report.files} files, {report.bytes / 1024 ** 2:.1f} MB, rows {report.rows}, "
@@ -286,7 +289,9 @@ def test_move_copies_and_verifies_everything_and_repoints_slides(library_folder,
     assert report.rewritten_paths == localized
     new_snaps = (dst / "data" / "snapshots").resolve()
     assert stored and all(Path(p).parent == new_snaps and Path(p).is_file() for p in stored)
-    assert str(src) not in notebook and new_snaps.as_posix() in notebook
+    links = [notebook_links.local_path(m.group(2)) for m in notebook_links.IMAGE_LINK_RE.finditer(notebook)]
+    print("notebook links:", links[:3])
+    assert str(src) not in notebook and links and all(Path(p).parent == new_snaps for p in links)
     assert not list(dst.glob(loc.STAGING_PREFIX + "*"))
     # The old folder is retired: no longer a library, everything kept in a dated copy
     old = loc.retire_old_library(src, dst)
@@ -564,3 +569,55 @@ def test_dialog_screenshots(qapp, std, library_folder, tmp_path):
             dlg.grab().save(str(Path(shot_dir) / f"library_{name}.png"))
         finally:
             dispose(qapp, dlg)
+
+
+def test_changing_the_library_with_other_settings_changed_asks_once_and_restarts_once(qapp, monkeypatch, tmp_path):
+    """Settings > Change Folder… also saves the dialog's other settings. With new progress rules,
+    Cancel in their red question cancelled only them: the move was recorded anyway and the player
+    restarted into it, without the other settings. With a new language it asked "start again?",
+    started itself again, and then a second time. A restart never reopens the files the player
+    was started with (an "Open with" video joined the new, empty library)."""
+    import sys
+    import database
+    import ui.library_setup as library_setup
+    from ui.custom_dialogs import DarkMessageBox
+    from ui.settings_dialog import SettingsDialog
+    database.initialize()
+
+    class FakeFolderDialog:
+        def __init__(self, *a, **k):
+            self.action, self.target = "new", tmp_path / "New library"
+
+        def exec(self):
+            return library_setup.QDialog.DialogCode.Accepted
+
+    applied, restarts, started = [], [], []
+    monkeypatch.setattr(library_setup, "LibraryFolderDialog", FakeFolderDialog)
+    monkeypatch.setattr(library_setup, "apply_choice", lambda *a, **k: applied.append(a))
+    monkeypatch.setattr(library_setup, "restart_application", lambda: restarts.append(1))
+    monkeypatch.setattr(DarkMessageBox, "question", classmethod(lambda cls, *a, **k: DarkMessageBox.StandardButton.Yes))
+
+    dlg = SettingsDialog()
+    try:
+        dlg.strict_progress_cb.setChecked(not dlg.strict_progress_cb.isChecked())
+        monkeypatch.setattr(dlg, "_confirm_progress_rules", lambda rules: False)      # Cancel
+        dlg._change_library_folder()
+        assert applied == [] and restarts == [], "the move went ahead after Cancel"
+        monkeypatch.setattr(dlg, "_confirm_progress_rules", lambda rules: True)
+        dlg.language_combo.setCurrentIndex(dlg.language_combo.findData("tr"))
+        dlg._change_library_folder()
+        assert len(applied) == 1 and restarts == [1], (applied, restarts)
+    finally:
+        dispose(qapp, dlg)
+
+    monkeypatch.undo()                                   # the real restart_application again
+    import single_instance
+    from PyQt6.QtCore import QProcess
+    monkeypatch.setattr(QProcess, "startDetached", staticmethod(lambda prog, args: started.append(args) or True))
+    monkeypatch.setattr(sys, "argv", [sys.argv[0], str(tmp_path / "opened with.mp4")])
+    monkeypatch.setattr(qapp, "quit", lambda: None)
+    monkeypatch.setattr(qapp, "closeAllWindows", lambda: None)
+    monkeypatch.setattr(single_instance, "release_active", lambda: None)
+    library_setup.restart_application()
+    print("restart arguments:", started)
+    assert started and not any("opened with" in a for a in started[0])

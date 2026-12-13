@@ -4,8 +4,8 @@ import copy
 import shutil
 from pathlib import Path
 from PyQt6.QtWidgets import (
-    QDialog, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QComboBox, QButtonGroup,
-    QFrame, QSizePolicy, QMenu, QSpinBox, QPlainTextEdit
+    QAbstractButton, QDialog, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QComboBox,
+    QButtonGroup, QFrame, QSizePolicy, QMenu, QSpinBox, QPlainTextEdit
 )
 from PyQt6.QtCore import Qt, QPointF, QRectF, pyqtSignal
 from PyQt6.QtGui import (
@@ -214,6 +214,7 @@ class TextEditorDialog(QDialog):
                  color: QColor = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr("📝 Text Annotation Studio"))
+        apply_dark_title_bar(self)          # like every other window of the player (Windows)
         self.resize(580, 440)
         self.setStyleSheet("""
             QDialog {
@@ -311,14 +312,14 @@ class TextEditorDialog(QDialog):
         ctrl_row1.addWidget(self.size_spin)
 
         # Bold & Italic Toggles
-        self.btn_bold = QPushButton(tr("𝐁 Bold"))
+        self.btn_bold = QPushButton(tr("Bold"))
         self.btn_bold.setObjectName("toggleBtn")
         self.btn_bold.setCheckable(True)
         self.btn_bold.setChecked(font_bold)
         self.btn_bold.clicked.connect(self._on_format_changed)
         ctrl_row1.addWidget(self.btn_bold)
 
-        self.btn_italic = QPushButton(tr("𝐼 Italic"))
+        self.btn_italic = QPushButton(tr("Italic"))
         self.btn_italic.setObjectName("toggleBtn")
         self.btn_italic.setCheckable(True)
         self.btn_italic.setChecked(font_italic)
@@ -482,7 +483,6 @@ class AnnotationCanvas(QWidget):
         self.is_panning = False
         self.pan_start_pos = None
         self.is_space_pressed = False
-        self.is_shift_pressed = False
 
         # Selection, Dragging & Handle State
         self.selected_stroke = None
@@ -514,10 +514,17 @@ class AnnotationCanvas(QWidget):
         self.current_font_italic = False
         self.current_bg_style = "transparent"
 
-        # Undo / Redo History Stacks
+        # Undo / Redo: copies of the whole drawing taken before each change (drawing, moving,
+        # reshaping, colour, width, text, delete, clear). Undo used to take back only the last
+        # shape drawn: a deleted shape, Clear, a move or a colour change could not be undone.
         self.strokes = []      # list of Stroke
-        self.redo_stack = []   # list of Stroke
+        self.undo_stack = []   # list of list of Stroke
+        self.redo_stack = []   # list of list of Stroke
         self.active_stroke = None
+        self._before_drag = None
+        self._drag_moved = False
+        self._press_deselected = False
+        self._toolbar_stroke = None
 
     def load_image(self, file_path_or_image):
         """Loads the slide image into canvas from file path or QImage."""
@@ -536,6 +543,7 @@ class AnnotationCanvas(QWidget):
         else:
             return False
         self.strokes.clear()
+        self.undo_stack.clear()
         self.redo_stack.clear()
         self.reset_zoom()
         self.update()
@@ -577,6 +585,9 @@ class AnnotationCanvas(QWidget):
         tb_w = self.floating_toolbar.width()
         tb_h = self.floating_toolbar.height()
 
+        if self._toolbar_stroke is not self.selected_stroke:      # another shape: follow it
+            self._toolbar_stroke = self.selected_stroke
+            self.floating_toolbar.user_positioned = False
         if getattr(self.floating_toolbar, 'user_positioned', False):
             # Maintain user's manually dragged position, clamped to canvas bounds
             cur_pos = self.floating_toolbar.pos()
@@ -591,7 +602,6 @@ class AnnotationCanvas(QWidget):
                 ty = int(w_rect.bottom() + 12)
                 ty = min(self.height() - tb_h - 10, ty)
             self.floating_toolbar.move(tx, ty)
-            self.floating_toolbar.user_positioned = True
             
         self.floating_toolbar.show()
         self.floating_toolbar.raise_()
@@ -619,8 +629,8 @@ class AnnotationCanvas(QWidget):
             new_stroke.rr_x_left += offset
             new_stroke.rr_x_right += offset
 
+        self._remember()
         self.strokes.append(new_stroke)
-        self.redo_stack.clear()
         self.selected_stroke = new_stroke
         self._update_floating_toolbar_position()
         self.update()
@@ -632,64 +642,78 @@ class AnnotationCanvas(QWidget):
 
     def delete_selected_stroke(self):
         if self.selected_stroke and self.selected_stroke in self.strokes:
+            self._remember()
             self.strokes.remove(self.selected_stroke)
-            self.selected_stroke = None
-            self.floating_toolbar.hide()
+            self._drop_selection()
             self.update()
             self.history_changed.emit()
 
     def set_color(self, color_hex: str):
         self.current_color = QColor(color_hex)
-        if self.selected_stroke:
+        if self.selected_stroke and self.selected_stroke.color != QColor(color_hex):
+            self._remember()
             self.selected_stroke.color = QColor(color_hex)
             self.update()
             self.history_changed.emit()
 
     def set_width(self, width: int):
         self.current_width = max(1, width)
-        if self.selected_stroke and self.selected_stroke.tool_type not in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE):
+        if (self.selected_stroke and self.selected_stroke.tool_type not in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE)
+                and self.selected_stroke.width != max(1, width)):
+            self._remember()
             self.selected_stroke.width = max(1, width)
             self.update()
             self.history_changed.emit()
 
     def set_line_style(self, style: Qt.PenStyle):
         self.current_line_style = style
-        if self.selected_stroke:
+        if self.selected_stroke and self.selected_stroke.line_style != style:
+            self._remember()
             self.selected_stroke.line_style = style
             self.update()
             self.history_changed.emit()
 
     def set_font_size(self, size: int):
         self.current_font_size = max(8, size)
-        if self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE):
+        if (self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE)
+                and getattr(self.selected_stroke, "font_size", None) != max(8, size)):
+            self._remember()
             self.selected_stroke.font_size = max(8, size)
             self.update()
             self.history_changed.emit()
 
     def set_font_family(self, family: str):
         self.current_font_family = family
-        if self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE):
+        if (self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE)
+                and getattr(self.selected_stroke, "font_family", None) != family):
+            self._remember()
             self.selected_stroke.font_family = family
             self.update()
             self.history_changed.emit()
 
     def set_font_bold(self, bold: bool):
         self.current_font_bold = bold
-        if self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE):
+        if (self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE)
+                and getattr(self.selected_stroke, "font_bold", None) != bold):
+            self._remember()
             self.selected_stroke.font_bold = bold
             self.update()
             self.history_changed.emit()
 
     def set_font_italic(self, italic: bool):
         self.current_font_italic = italic
-        if self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE):
+        if (self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE)
+                and getattr(self.selected_stroke, "font_italic", None) != italic):
+            self._remember()
             self.selected_stroke.font_italic = italic
             self.update()
             self.history_changed.emit()
 
     def set_bg_style(self, bg_style: str):
         self.current_bg_style = bg_style
-        if self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE):
+        if (self.selected_stroke and self.selected_stroke.tool_type in (Stroke.TOOL_TEXT, Stroke.TOOL_TA_BADGE)
+                and getattr(self.selected_stroke, "bg_style", None) != bg_style):
+            self._remember()
             self.selected_stroke.bg_style = bg_style
             self.update()
             self.history_changed.emit()
@@ -716,13 +740,11 @@ class AnnotationCanvas(QWidget):
         stroke.start_point = img_pt
         stroke.text = text
         stroke.font_size = max(14, self.current_font_size)
+        self._remember()
         self.strokes.append(stroke)
-        self.redo_stack.clear()
         self.selected_stroke = stroke
-        self.dragging_stroke = stroke
-        self.drag_start_mouse_img_pos = img_pt
-        self.drag_start_stroke_pos = QPointF(img_pt)
-        self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
+        self.text_selected.emit(stroke)
+        self._update_floating_toolbar_position()
         self.update()
         self.history_changed.emit()
 
@@ -801,31 +823,52 @@ class AnnotationCanvas(QWidget):
         else:
             super().wheelEvent(event)
 
+    HISTORY_LIMIT = 200
+
+    def _remember(self):
+        """Before a change: a copy of the drawing as it is, for Undo; a new change ends Redo."""
+        self.undo_stack.append(copy.deepcopy(self.strokes))
+        del self.undo_stack[:-self.HISTORY_LIMIT]
+        self.redo_stack.clear()
+
+    def _drop_selection(self):
+        """Nothing selected: the floating toolbar and the text controls let go of the shape (after
+        Undo / Clear they stayed on a shape that was gone, and Delete acted on it)."""
+        self.selected_stroke = None
+        self.dragging_stroke = None
+        self.active_handle = None
+        self.floating_toolbar.hide()
+        self.text_selected.emit(None)
+
     def can_undo(self) -> bool:
-        return len(self.strokes) > 0
+        return bool(self.undo_stack)
 
     def can_redo(self) -> bool:
-        return len(self.redo_stack) > 0
+        return bool(self.redo_stack)
 
     def undo(self):
-        if self.strokes:
-            stroke = self.strokes.pop()
-            self.redo_stack.append(stroke)
+        if self.undo_stack:
+            self.redo_stack.append(self.strokes)
+            self.strokes = self.undo_stack.pop()
+            self._drop_selection()
             self.update()
             self.history_changed.emit()
 
     def redo(self):
         if self.redo_stack:
-            stroke = self.redo_stack.pop()
-            self.strokes.append(stroke)
+            self.undo_stack.append(self.strokes)
+            self.strokes = self.redo_stack.pop()
+            self._drop_selection()
             self.update()
             self.history_changed.emit()
 
     def clear_all(self):
+        """Clear: undoable like every other change."""
         if not self.strokes:
             return
-        self.redo_stack.clear()
-        self.strokes.clear()
+        self._remember()
+        self.strokes = []
+        self._drop_selection()
         self.update()
         self.history_changed.emit()
 
@@ -1001,6 +1044,7 @@ class AnnotationCanvas(QWidget):
                 )
                 if dlg.exec() == QDialog.DialogCode.Accepted:
                     data = dlg.get_data()
+                    self._remember()
                     if data["text"]:
                         text_stroke.text = data["text"]
                         text_stroke.font_size = data["font_size"]
@@ -1055,10 +1099,13 @@ class AnnotationCanvas(QWidget):
 
         if event.button() == Qt.MouseButton.LeftButton:
             img_pt = self._widget_to_image_coords(QPointF(event.pos()))
-            
+            self._press_deselected = False
+
             # 1. Check if user clicked on existing annotation or handle to select/drag it
             hit_stroke, handle = self._find_stroke_at(img_pt)
             if hit_stroke:
+                self._before_drag = copy.deepcopy(self.strokes)   # for Undo, if it is moved
+                self._drag_moved = False
                 self.selected_stroke = hit_stroke
                 self.dragging_stroke = hit_stroke
                 self.active_handle = handle
@@ -1087,8 +1134,10 @@ class AnnotationCanvas(QWidget):
                 event.accept()
                 return
 
-            # Clicked outside any stroke -> deselect
+            # Clicked outside any stroke -> deselect (a click without a drag then only deselects:
+            # it used to add a dot, an empty shape or a whole position box as well)
             if self.selected_stroke:
+                self._press_deselected = True
                 self.selected_stroke = None
                 self.floating_toolbar.hide()
                 self.text_selected.emit(None)
@@ -1122,14 +1171,11 @@ class AnnotationCanvas(QWidget):
                         stroke.font_bold = data["font_bold"]
                         stroke.font_italic = data["font_italic"]
                         stroke.bg_style = data["bg_style"]
+                        self._remember()
                         self.strokes.append(stroke)
-                        self.redo_stack.clear()
+                        # stays where it was placed (it used to follow the mouse after OK: the
+                        # button was released in the text window, so the drag never ended)
                         self.selected_stroke = stroke
-                        self.dragging_stroke = stroke
-                        self.active_handle = "body"
-                        self.drag_start_mouse_img_pos = img_pt
-                        self.drag_start_stroke_pos = QPointF(img_pt)
-                        self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
                         self.text_selected.emit(stroke)
                         self._update_floating_toolbar_position()
                         self.update()
@@ -1166,6 +1212,8 @@ class AnnotationCanvas(QWidget):
             dx = img_pt.x() - self.drag_start_mouse_img_pos.x()
             dy = img_pt.y() - self.drag_start_mouse_img_pos.y()
             s = self.dragging_stroke
+            if dx or dy:
+                self._drag_moved = True
 
             if self.active_handle == "rr_target":
                 s.rr_target_y = self.drag_start_rr_coords['target_y'] + dy
@@ -1211,7 +1259,7 @@ class AnnotationCanvas(QWidget):
         if self.active_stroke:
             end_pt = img_pt
             # Angle Snapping with Shift key (0°, 45°, 90°, 135°, 180°)
-            if self.is_shift_pressed and self.active_stroke.start_point and self.active_stroke.tool_type in (Stroke.TOOL_TRENDLINE, Stroke.TOOL_RAY, Stroke.TOOL_ARROW):
+            if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) and self.active_stroke.start_point and self.active_stroke.tool_type in (Stroke.TOOL_TRENDLINE, Stroke.TOOL_RAY, Stroke.TOOL_ARROW):
                 p1 = self.active_stroke.start_point
                 dx = img_pt.x() - p1.x()
                 dy = img_pt.y() - p1.y()
@@ -1252,6 +1300,12 @@ class AnnotationCanvas(QWidget):
 
         # Finish Dragging Annotation or Handle
         if self.dragging_stroke:
+            if self._drag_moved and self._before_drag is not None:       # a move / reshape: undoable
+                self.undo_stack.append(self._before_drag)
+                del self.undo_stack[:-self.HISTORY_LIMIT]
+                self.redo_stack.clear()
+            self._before_drag = None
+            self._drag_moved = False
             self.dragging_stroke = None
             self.active_handle = None
             self.drag_start_mouse_img_pos = None
@@ -1260,6 +1314,7 @@ class AnnotationCanvas(QWidget):
             self.drag_start_points.clear()
             self.drag_start_rr_coords.clear()
             self._restore_cursor()
+            self._update_floating_toolbar_position()      # follows the shape to where it went
             self.history_changed.emit()
             self.update()
             event.accept()
@@ -1269,7 +1324,7 @@ class AnnotationCanvas(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self.active_stroke:
             img_pt = self._widget_to_image_coords(QPointF(event.pos()))
             end_pt = img_pt
-            if self.is_shift_pressed and self.active_stroke.start_point and self.active_stroke.tool_type in (Stroke.TOOL_TRENDLINE, Stroke.TOOL_RAY, Stroke.TOOL_ARROW):
+            if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) and self.active_stroke.start_point and self.active_stroke.tool_type in (Stroke.TOOL_TRENDLINE, Stroke.TOOL_RAY, Stroke.TOOL_ARROW):
                 p1 = self.active_stroke.start_point
                 dx = img_pt.x() - p1.x()
                 dy = img_pt.y() - p1.y()
@@ -1283,6 +1338,19 @@ class AnnotationCanvas(QWidget):
             self.active_stroke.end_point = end_pt
             if self.active_stroke.tool_type in (Stroke.TOOL_PEN, Stroke.TOOL_HIGHLIGHTER):
                 self.active_stroke.points.append(img_pt)
+
+            # A click without a drag: no shape that needs a size (it added invisible empty
+            # rectangles, lines, ellipses), and nothing at all when the click only deselected
+            start = self.active_stroke.start_point
+            reach = max((math.hypot(q.x() - start.x(), q.y() - start.y())
+                         for q in self.active_stroke.points + [end_pt]), default=0.0) * self.scale_factor
+            sized = (Stroke.TOOL_TRENDLINE, Stroke.TOOL_RAY, Stroke.TOOL_ARROW, Stroke.TOOL_RECT,
+                     Stroke.TOOL_ELLIPSE, Stroke.TOOL_ZONE, Stroke.TOOL_FIBONACCI)
+            if reach < 4 and (self.active_stroke.tool_type in sized or self._press_deselected):
+                self.active_stroke = None
+                self.update()
+                event.accept()
+                return
 
             # Special initialization for Position Tools (Long, Short, and legacy Risk:Reward)
             if self.active_stroke.tool_type in (Stroke.TOOL_LONG_POSITION, Stroke.TOOL_SHORT_POSITION, Stroke.TOOL_RISK_REWARD) and self.active_stroke.start_point and self.active_stroke.end_point:
@@ -1334,9 +1402,9 @@ class AnnotationCanvas(QWidget):
                 self.active_stroke.rr_x_right = x_max
 
             committed = self.active_stroke
+            self._remember()
             self.strokes.append(committed)
             self.active_stroke = None
-            self.redo_stack.clear()
             self.selected_stroke = committed
             self._update_floating_toolbar_position()
             self.update()
@@ -2458,8 +2526,10 @@ class SnapshotEditorDialog(QDialog):
         self.font_combo.currentIndexChanged.connect(self._on_font_changed)
         row2_layout.addWidget(self.font_combo)
 
-        # Bold & Italic Format Buttons
-        self.btn_bold = QPushButton("𝐁")
+        # Bold & Italic Format Buttons: plain letters drawn bold / italic (the mathematical
+        # 𝐁 / 𝐼 letters are missing in many fonts), and no padding: the theme's 14 px on each side
+        # left no room for the letter in a 26 px button - both showed as empty squares
+        self.btn_bold = QPushButton("B")
         self.btn_bold.setFixedSize(26, 26)
         self.btn_bold.setCheckable(True)
         self.btn_bold.setChecked(True)
@@ -2470,6 +2540,7 @@ class SnapshotEditorDialog(QDialog):
                 border: 1px solid #3E3E3E;
                 color: #E2E8F0;
                 border-radius: 4px;
+                padding: 0px;
                 font-weight: bold;
                 font-size: 13px;
             }
@@ -2482,7 +2553,7 @@ class SnapshotEditorDialog(QDialog):
         self.btn_bold.clicked.connect(self._on_bold_toggled)
         row2_layout.addWidget(self.btn_bold)
 
-        self.btn_italic = QPushButton("𝐼")
+        self.btn_italic = QPushButton("I")
         self.btn_italic.setFixedSize(26, 26)
         self.btn_italic.setCheckable(True)
         self.btn_italic.setChecked(False)
@@ -2493,8 +2564,10 @@ class SnapshotEditorDialog(QDialog):
                 border: 1px solid #3E3E3E;
                 color: #E2E8F0;
                 border-radius: 4px;
+                padding: 0px;
                 font-style: italic;
-                font-size: 13px;
+                font-family: serif;
+                font-size: 14px;
             }
             QPushButton:checked {
                 background-color: #007AFF;
@@ -2600,6 +2673,14 @@ class SnapshotEditorDialog(QDialog):
         bottom_row.addWidget(self.save_btn)
 
         main_layout.addLayout(bottom_row)
+
+        # The keys belong to the slide: Space pans, Delete removes, Ctrl+Z undoes. A clicked
+        # button kept the keyboard, so Space pressed it again (or pressed Save and closed the
+        # studio) instead of panning. Buttons and lists are used with the mouse here.
+        for control in self.findChildren(QAbstractButton) + self.findChildren(QComboBox):
+            control.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.canvas.setFocus()
 
     def _on_tool_changed_from_canvas(self, tool_type: str):
         for btn in self.tool_group.buttons():
@@ -2758,9 +2839,8 @@ class SnapshotEditorDialog(QDialog):
         super().reject()
 
     def keyPressEvent(self, event):
-        # Shift: Angle Snapping Mode
-        if event.key() in (Qt.Key.Key_Shift, Qt.Key.Key_Control):
-            self.canvas.is_shift_pressed = True
+        # (Shift for 45° lines is read from each mouse event: Ctrl used to count as Shift, and a
+        # release swallowed by a message box left it switched on)
 
         # Copy: Ctrl+C
         if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and event.key() == Qt.Key.Key_C:
@@ -2831,9 +2911,7 @@ class SnapshotEditorDialog(QDialog):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if event.key() in (Qt.Key.Key_Shift, Qt.Key.Key_Control):
-            self.canvas.is_shift_pressed = False
-        elif event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self.canvas.is_space_pressed = False
             self.canvas._restore_cursor()
             event.accept()

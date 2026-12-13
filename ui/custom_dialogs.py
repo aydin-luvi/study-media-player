@@ -1,5 +1,6 @@
 import html
 import sys
+from pathlib import Path
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QFrame, QMessageBox,
     QGraphicsDropShadowEffect
@@ -608,3 +609,16 @@ def ask_course_name(parent, title: str, prompt: str, default_text: str = "", exc
         if box.selected_button == QMessageBox.StandardButton.Yes:
             return name
         text = name
+
+
+def export_start_path(file_name: str = "") -> str:
+    """Where a Save / Choose Folder dialog for an export starts: the user's Documents folder (as
+    the system names it: QStandardPaths, so a Documents folder moved to OneDrive is found), else
+    the home folder. A bare file name started in the current folder - the program folder, so an
+    export saved there was deleted with it when a new version replaced that folder."""
+    from PyQt6.QtCore import QStandardPaths
+    folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+                  or Path.home())
+    if not folder.is_dir():
+        folder = Path.home()
+    return str(folder / file_name) if file_name else str(folder)

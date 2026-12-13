@@ -63,6 +63,51 @@ def log_line(message: str):
 def _crash_logger(exctype, value, tb):
     log_line("CRASH/ERROR:\n" + "".join(traceback.format_exception(exctype, value, tb)))
     sys.__excepthook__(exctype, value, tb)
+    tell_the_user_about(exctype, value)
+
+
+_errors_shown = set()
+_error_box = []                 # the message on screen (at most one)
+
+
+def tell_the_user_about(exctype, value):
+    """An error nobody expected, while the window runs: says so in a message. It used to go to
+    the log only, so the action simply did nothing (an export into a folder that cannot be
+    written: the save dialog closed, nothing else happened). One message at a time, and the same
+    error only once, so an error that repeats (in painting, say) cannot flood the screen."""
+    if issubclass(exctype, (KeyboardInterrupt, SystemExit)):
+        return
+    try:
+        from PyQt6.QtCore import QTimer
+        from PyQt6.QtWidgets import QApplication
+    except ImportError:
+        return
+    if QApplication.instance() is None or not isinstance(QApplication.instance(), QApplication):
+        return
+    error = f"{exctype.__name__}: {value}".strip()
+    if error in _errors_shown or _error_box:
+        return
+    _errors_shown.add(error)
+    QTimer.singleShot(0, lambda: _show_error(error))
+
+
+def _show_error(error: str):
+    try:
+        from PyQt6.QtCore import Qt
+        from ui.custom_dialogs import DarkMessageBox
+        box = DarkMessageBox(
+            None, tr("Something Went Wrong"),
+            tr("The player ran into an error, so what you just did may not have been done:\n\n"
+               "{error}\n\nThe details are in the log file:\n{log}").format(error=error,
+                                                                         log=config.LOG_PATH),
+            icon_type="warning")
+        box.setModal(False)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        _error_box.append(box)
+        box.destroyed.connect(lambda *_: _error_box.clear())
+        box.show()
+    except Exception:
+        _error_box.clear()          # never an error about the error message
 
 
 def _fatal(title: str, text: str):
@@ -242,6 +287,9 @@ def run_uninstall() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(config.APP_NAME)
     app.setWindowIcon(app_icon())
+    import i18n
+    i18n.set_language()                  # the computer's language (it asked in English before)
+    i18n.install_qt_translations(app)
     answer = DarkMessageBox.question(
         None, tr("Uninstall Study Media Player"),
         tr("Remove Study Media Player from the Start menu, the desktop, \"Open with\" and the list of "

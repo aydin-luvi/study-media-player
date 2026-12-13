@@ -38,7 +38,7 @@ SHORTCUTS = [
     ]),
     (tr_later("Views"), [
         ("W", tr_later("Notes Hub (press again to go back to the player)")),
-        ("G", tr_later("Course grid")),
+        ("G", tr_later("Course grid (press again to go back to the player)")),
         ("P", tr_later("Show / hide the playlist")),
         ("N", tr_later("Show / hide the notes drawer")),
         (tr_later("F  /  F11  /  double-click"), tr_later("Fullscreen")),

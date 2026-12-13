@@ -365,10 +365,12 @@ class CourseOverviewWidget(QWidget):
 
     # --- interaction -----------------------------------------------------------------------
     def _on_item_activated(self, item: QListWidgetItem):
+        """Plays the card's lesson; the window switches to the player when it starts. (It used to
+        switch here as well: a card whose file is missing said "not found" and then left the grid
+        anyway.)"""
         video = item.data(Qt.ItemDataRole.UserRole)
         if video:
             self.video_selected.emit(video)
-            self.switch_to_player_requested.emit()
 
     def _set_filter(self, mode: str):
         self.filter_mode = mode

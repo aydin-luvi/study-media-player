@@ -8,7 +8,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 import database
-from ui.custom_dialogs import DarkMessageBox, apply_dark_title_bar, app_icon, take_safety_backup
+from ui.custom_dialogs import DarkMessageBox, apply_dark_title_bar, app_icon, export_start_path, take_safety_backup
 import config
 from platform_utils import open_folder
 from i18n import tr, tr_later, format_date
@@ -512,7 +512,7 @@ class SettingsDialog(QDialog):
                                    tr("The backup could not be saved (is the disk full?). Nothing was changed."))
 
     def _export_backup_zip(self):
-        path, _ = QFileDialog.getSaveFileName(self, tr("Export Complete Study Backup"), "study_player_backup.zip", tr("ZIP Archive (*.zip)"))
+        path, _ = QFileDialog.getSaveFileName(self, tr("Export Complete Study Backup"), export_start_path("study_player_backup.zip"), tr("ZIP Archive (*.zip)"))
         if path:
             ok = database.export_backup_zip(path)
             if ok:
@@ -734,13 +734,21 @@ class SettingsDialog(QDialog):
         dlg = LibraryFolderDialog("change", current=config.LIBRARY_ROOT, parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.action:
             return
+        # The other settings changed in this dialog are saved with it. New progress rules are
+        # confirmed first: Cancel there used to cancel only them - the move was already recorded
+        # and the player restarted into it, without the rest of the settings.
+        new_rules = self._changed_progress_rules()
+        if new_rules is not None and not self._confirm_progress_rules(new_rules):
+            return                     # nothing changed; the dialog stays open
         try:
             apply_choice(dlg.action, dlg.target, current=config.LIBRARY_ROOT)
         except OSError as e:
             DarkMessageBox.warning(self, tr("Library Folder"), tr("The change could not be saved:\n{e}").format(
                                                                e=e))
             return
-        self._save_settings()          # keeps the other settings changed in this dialog
+        # (a changed language needs no question either: the player starts again right away, once -
+        # it used to ask, start itself again, and then start a second time here)
+        self._save_settings(rules_confirmed=True, offer_restart=False)
         restart_application()
 
     def _open_backups_folder(self):
@@ -878,13 +886,13 @@ class SettingsDialog(QDialog):
             return False
         return take_safety_backup(self, "pre_progress_rules", tr("Change Progress Rules"))
 
-    def _save_settings(self):
+    def _save_settings(self, rules_confirmed: bool = False, offer_restart: bool = True) -> bool:
         """Persists settings to SQLite and emits settings_saved signal. Lesson progress is
         recalculated only when the progress rules changed (it used to happen on every save, so
-        with Strict Progress Mode on any save could lower progress)."""
+        with Strict Progress Mode on any save could lower progress). False: nothing was saved."""
         new_rules = self._changed_progress_rules()
-        if new_rules is not None and not self._confirm_progress_rules(new_rules):
-            return
+        if new_rules is not None and not rules_confirmed and not self._confirm_progress_rules(new_rules):
+            return False
         database.set_setting("strict_progress_mode", "true" if self.strict_progress_cb.isChecked() else "false")
         database.set_setting("auto_complete_threshold", str(self.threshold_spin.value()))
         if new_rules is not None:
@@ -904,10 +912,11 @@ class SettingsDialog(QDialog):
 
         self.settings_saved.emit()
         self.accept()
-        if language_changed and i18n.resolve(language) != i18n.language():
+        if offer_restart and language_changed and i18n.resolve(language) != i18n.language():
             # Windows are built in one language; the new one shows from the next start
             if DarkMessageBox.question(
                     self.parentWidget(), tr("Language"),
                     tr("The player shows the new language when it starts again. Start it again now?")
                     ) == DarkMessageBox.StandardButton.Yes:
                 self._restart_application()
+        return True

@@ -13,6 +13,7 @@ import pytest
 
 import config
 import database
+import notebook_links
 from conftest import PROJECT_DIR, open_read_only, real_course_titles, source_counts, source_rows
 
 _SMALL, BIG = real_course_titles()
@@ -141,8 +142,49 @@ def test_notebook_windows_image_links_are_localized(real_snapshots):
     old_folder = "C:/Users/Student/AppData/Roaming/StudyMediaPlayer/data/snapshots"
     md = f"Intro\n\n![Screenshot|w=300]({old_folder}/{name})\n"
     out = database.localize_notebook_markdown(md)
-    assert f"]({(config.SNAPSHOT_DIR / name).resolve().as_posix()})" in out
+    m = database._MD_IMAGE_RE.search(out)
+    assert m.group(1) == "Screenshot|w=300"
+    assert notebook_links.local_path(m.group(2)) == (config.SNAPSHOT_DIR / name).resolve().as_posix()
     assert old_folder not in out
+
+
+def test_picture_links_survive_spaces_and_brackets_in_folder_names():
+    """A notebook picture link is a plain path while that is safe, otherwise a file URL: Markdown
+    ends a link at a space (a Mac's ~/Library/Application Support, C:/Users/student name) or an
+    unbalanced bracket. Every form reads back as the same file; a link to another computer reads
+    back as a network path, which the player never opens."""
+    cases = {
+        "/home/user/.local/share/StudyMediaPlayer/data/snapshots/a.png": "/home/user/.local/share/StudyMediaPlayer/data/snapshots/a.png",
+        "/Users/me/Library/Application Support/StudyMediaPlayer/data/snapshots/a.png":
+            "file:///Users/me/Library/Application%20Support/StudyMediaPlayer/data/snapshots/a.png",
+        "C:/Users/student name/AppData/Roaming/StudyMediaPlayer/data/snapshots/a.png":
+            "file:///C:/Users/student%20name/AppData/Roaming/StudyMediaPlayer/data/snapshots/a.png",
+        "D:/Library (2)/x #1.png": "file:///D:/Library%20%282%29/x%20%231.png",
+        "/home/user/Ders Notları/a.png": "file:///home/user/Ders%20Notlar%C4%B1/a.png",
+    }
+    for path, target in cases.items():
+        assert notebook_links.image_link_target(path) == target
+        assert notebook_links.local_path(target) == path
+        m = database._MD_IMAGE_RE.fullmatch(notebook_links.image_link(path, "Screenshot|w=500"))
+        assert m and m.group(1) == "Screenshot|w=500" and notebook_links.local_path(m.group(2)) == path
+    assert notebook_links.image_link_target("C:\\Users\\user\\a b\\x.png") == "file:///C:/Users/user/a%20b/x.png"
+    assert notebook_links.local_path("<D:/a b/x.png>") == "D:/a b/x.png"
+    # raw links of earlier versions (a space and brackets in the library folder's name) are read
+    # as pictures, each on its own; text after a link to something else is never swallowed
+    a, b = config.SNAPSHOT_DIR / "raw_a.png", config.SNAPSHOT_DIR / "raw_b.png"
+    for f in (a, b):
+        f.write_bytes(b"\x89PNG picture")
+    raw = f"![Screenshot]({a.as_posix()}) and ![Screenshot|w=300]({b.as_posix()})"
+    assert " " in a.as_posix() and "(" in a.as_posix()
+    shown = database.localize_notebook_markdown(raw)
+    assert [notebook_links.local_path(m.group(2)) for m in database._MD_IMAGE_RE.finditer(shown)] == [
+        a.resolve().as_posix(), b.resolve().as_posix()] and " and ![Screenshot|w=300](" in shown
+    other = "![chart](/srv/doc.pdf) see the slide (raw_a.png) below"
+    assert database.localize_notebook_markdown(other) == other
+    for remote in ("file://attacker.example/share/a%20b.png", "\\\\attacker.example\\share\\a.png"):
+        assert not database.picture_reference_allowed(notebook_links.local_path(remote))
+        assert database.resolve_snapshot_path(remote) is None or database.is_library_image(
+            database.resolve_snapshot_path(remote))
 
 
 # --- backups, restore, recovery -------------------------------------------------
@@ -638,6 +680,72 @@ def test_relocate_relinks_real_lessons_and_keeps_progress(real_db, real_video_fi
             assert after[vid][key] == before[vid][key]
     assert database.count_missing_files(70) == len(before) - len(targets)
     assert list(database.BACKUP_DIR.glob("*_pre_relocate.db"))
+
+
+def test_relocate_to_a_folder_without_the_lessons_keeps_the_course_folder(real_db, tmp_path):
+    """Relocate Folder… with the wrong folder chosen (nothing of the course in it) still made it the
+    course's folder: the next time the course was opened, its folder was read and every video in
+    that folder joined the course."""
+    wrong = tmp_path / "Holiday videos"
+    wrong.mkdir()
+    for name in ("beach.mp4", "party.mkv"):
+        (wrong / name).write_bytes(b"\x00")
+    folder_before = database.get_playlist(70)["folder_path"]
+    lessons_before = len(database.get_videos(70))
+    res = database.relocate_playlist(70, str(wrong))
+    print("relocate result:", res)
+    assert res["relinked"] == 0 and res["missing"] > 0
+    assert database.get_playlist(70)["folder_path"] == folder_before
+    database.sync_playlist_from_folder(70)              # what opening the course does
+    assert len(database.get_videos(70)) == lessons_before
+
+
+def test_a_course_in_section_folders_keeps_the_sections_in_order(tmp_path):
+    """Courses often come as one folder per section, each numbered from 01. Importing sorted the
+    lessons by file name only, so the sections were interleaved: 01 of every section first, then
+    02 of every section, ..."""
+    course = tmp_path / "Course"
+    layout = {"Section 1 - Basics": ["01 Welcome.mp4", "02 Tools.mp4", "10 Summary.mp4"],
+              "Section 2 - Practice": ["01 Setup.mp4", "02 First steps.mp4"],
+              "Section 10 - Extras": ["01 Bonus.mp4"]}
+    for folder, files in layout.items():
+        (course / folder).mkdir(parents=True)
+        for name in files:
+            (course / folder / name).write_bytes(b"\x00")
+    (course / "00 Read me first.mp4").write_bytes(b"\x00")
+    pid = database.create_playlist("Course", str(course))
+    database.add_videos_to_playlist(pid, database._scan_media_files(str(course)))
+    order = [Path(v["file_path"]).relative_to(course.resolve()).as_posix() for v in database.get_videos(pid)]
+    print(order)
+    assert order == ["00 Read me first.mp4",
+                     "Section 1 - Basics/01 Welcome.mp4", "Section 1 - Basics/02 Tools.mp4",
+                     "Section 1 - Basics/10 Summary.mp4",
+                     "Section 2 - Practice/01 Setup.mp4", "Section 2 - Practice/02 First steps.mp4",
+                     "Section 10 - Extras/01 Bonus.mp4"]
+
+
+def test_a_course_built_by_hand_keeps_only_the_files_picked(tmp_path):
+    """A course made with + Add Videos from a few files of a folder was tied to that folder, so
+    the next time it opened every other video there joined it (3 picked of 50 in Downloads: all
+    50). It keeps what was picked now; a course that holds the whole folder still follows it, so
+    new lessons put there appear by themselves."""
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    for name in ("talk.mp4", "movie.mkv", "song.mp3", "notes.txt"):
+        (downloads / name).write_bytes(b"\x00")
+    picked = database.create_playlist("Exam prep")
+    database.add_videos_to_playlist(picked, [str(downloads / "talk.mp4")])
+    database.sync_playlist_from_folder(picked)                  # what opening the course does
+    assert [v["file_name"] for v in database.get_videos(picked)] == ["talk.mp4"]
+    assert not database.get_playlist(picked)["folder_path"]
+
+    whole = database.create_playlist("Everything")
+    database.add_videos_to_playlist(whole, [str(downloads / n) for n in ("talk.mp4", "movie.mkv", "song.mp3")])
+    database.sync_playlist_from_folder(whole)
+    assert database.get_playlist(whole)["folder_path"] == str(downloads.resolve())
+    (downloads / "new lesson.mp4").write_bytes(b"\x00")
+    database.sync_playlist_from_folder(whole)
+    assert "new lesson.mp4" in [v["file_name"] for v in database.get_videos(whole)]
 
 
 # --- exports -------------------------------------------------------------------------
@@ -1238,3 +1346,60 @@ def test_undo_completed_sticks(real_db):
     database.update_video_progress(v["id"], dur // 5, dur)           # watches on a little
     again = database.get_video_by_id(v["id"])
     assert again["is_completed"] == 0 and 19.0 < again["progress_pct"] < 21.0
+
+
+def test_a_removed_lesson_stays_out_of_its_course(tmp_path):
+    """Remove from Course deleted the lesson, but opening the course read its folder again
+    (sync_playlist_from_folder) and added the file back at the end of the list. It now stays out,
+    also after the course folder was moved; adding the file by hand brings it back."""
+    database.initialize()
+    folder = tmp_path / "Course"
+    folder.mkdir()
+    for name in ("01 intro.mp4", "02 basics.mp4", "03 extra.mp4"):
+        (folder / name).write_bytes(b"x")
+    pid = database.create_playlist("Course", str(folder))
+    assert database.sync_playlist_from_folder(pid)[0] == 3
+    extra = next(v for v in database.get_videos(pid) if v["file_name"] == "03 extra.mp4")
+    database.delete_video_from_playlist(extra["id"])
+
+    def names():
+        return [v["file_name"] for v in database.get_videos(pid)]
+    assert database.sync_playlist_from_folder(pid)[0] == 0          # the course is opened again
+    assert names() == ["01 intro.mp4", "02 basics.mp4"]
+
+    moved = tmp_path / "Other drive" / "Course"                     # the course folder moved
+    moved.parent.mkdir()
+    folder.rename(moved)
+    database.relocate_playlist(pid, str(moved))
+    assert database.sync_playlist_from_folder(pid)[0] == 0
+    assert names() == ["01 intro.mp4", "02 basics.mp4"]
+
+    (moved / "04 new.mp4").write_bytes(b"x")                        # a new file still comes in
+    assert database.sync_playlist_from_folder(pid)[0] == 1
+    assert database.add_videos_to_playlist(pid, [str(moved / "03 extra.mp4")]) == 1   # by hand
+    assert database.sync_playlist_from_folder(pid)[0] == 0
+    assert sorted(names()) == ["01 intro.mp4", "02 basics.mp4", "03 extra.mp4", "04 new.mp4"]
+    database.delete_video_from_playlist(next(v["id"] for v in database.get_videos(pid)
+                                             if v["file_name"] == "03 extra.mp4"))
+    database.sync_playlist_from_folder(pid)
+    assert "03 extra.mp4" not in names()                            # removed again: out again
+
+
+def test_continue_skips_a_lesson_whose_file_is_missing(tmp_path):
+    """After a lesson watched to the end, the start screen offers the next lesson; it offered the
+    next one even when its file was missing ("not on this computer") while the one after it was
+    there. Now the next lesson whose file exists, as Next and autoplay choose."""
+    database.initialize()
+    folder = tmp_path / "Course"
+    folder.mkdir()
+    for name in ("01.mp4", "02.mp4", "03.mp4"):
+        (folder / name).write_bytes(b"x")
+    pid = database.create_playlist("Course", str(folder))
+    database.sync_playlist_from_folder(pid)
+    first, second, third = database.get_videos(pid)
+    (folder / "02.mp4").unlink()                                  # its file is gone
+    database.update_video_progress(first["id"], 60_000, 60_000)   # the first watched to the end
+    nxt = database.get_continue_lesson(pid)
+    assert nxt["id"] == third["id"] and nxt["continue_reason"] == "next"
+    (folder / "03.mp4").unlink()                                  # nothing playable follows
+    assert database.get_continue_lesson(pid)["id"] == second["id"]

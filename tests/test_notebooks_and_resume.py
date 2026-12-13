@@ -362,6 +362,121 @@ def test_note_card_copies_into_the_chosen_notebook(qapp, real_db, monkeypatch):
         dispose(qapp, card)
 
 
+def _pictures(edit) -> list:
+    """The local files of the pictures an editor shows (fragments that Qt read as images)."""
+    import notebook_links
+    found = []
+    block = edit.document().begin()
+    while block.isValid():
+        it = block.begin()
+        while not it.atEnd():
+            fmt = it.fragment().charFormat()
+            if fmt.isImageFormat():
+                found.append(os.path.normcase(os.path.realpath(notebook_links.local_path(fmt.toImageFormat().name()))))
+            it += 1
+        block = block.next()
+    return found
+
+
+def _magenta_pixels(widget) -> int:
+    img = widget.grab().toImage()
+    return sum(1 for x in range(0, img.width(), 3) for y in range(0, img.height(), 3)
+               if (c := img.pixelColor(x, y)).red() > 200 and c.blue() > 200 and c.green() < 60)
+
+
+def _course_with_a_slide_note(tmp_path):
+    pid = database.create_playlist("Spaces course", str(tmp_path))
+    database.add_videos_to_playlist(pid, [str(tmp_path / "lesson 1.mp4")])
+    vid = database.get_videos(pid)[0]["id"]
+    slide = config.SNAPSHOT_DIR / "snap_spaces_1.png"
+    img = QImage(320, 180, QImage.Format.Format_RGB32)
+    img.fill(Qt.GlobalColor.magenta)
+    assert img.save(str(slide))
+    note_id = database.add_note(vid, 12_000, "a note with a slide", str(slide))
+    return pid, database.get_note_by_id(note_id), slide
+
+
+def _norm(path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
+def test_notebook_pictures_work_in_a_library_folder_with_spaces(qapp, tmp_path, monkeypatch):
+    """On a Mac the library is in ~/Library/Application Support/StudyMediaPlayer, on Windows a
+    user name may have a space (C:/Users/student name). Markdown ends a picture link at the space:
+    every slide copied into a notebook (📋 Notebook), inserted, pasted or dropped there was shown
+    as the text "![Screenshot](/Users/me/...)", and saving split that text over two lines. (The
+    tests' library folder has a space and brackets in its name; it had none before.)"""
+    from PyQt6.QtWidgets import QFileDialog
+    from ui.smart_notes_workspace import CourseNotebookEdit, NoteCardWidget
+    assert " " in str(config.SNAPSHOT_DIR) and "(" in str(config.SNAPSHOT_DIR)
+    pid, note, slide = _course_with_a_slide_note(tmp_path)
+    outside = tmp_path / "my chart (final).png"
+    img = QImage(200, 120, QImage.Format.Format_RGB32)
+    img.fill(Qt.GlobalColor.magenta)
+    assert img.save(str(outside))
+    card = NoteCardWidget(note, show_video_title=True)
+    edit = CourseNotebookEdit()
+    edit.resize(700, 900)
+    again = CourseNotebookEdit()
+    again.resize(700, 900)
+    try:
+        card._on_copy_to_notebook()                                   # 📋 Notebook on the card
+        edit.set_content_markdown(database.get_notebook_text(pid, database.MAIN_NOTEBOOK_ID))
+        edit.moveCursor(edit.textCursor().MoveOperation.End)
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(outside), ""))
+        edit._insert_image_from_file_dialog()                         # Insert Image
+        shown = _pictures(edit)
+        print("pictures:", shown, "\ntext:", repr(edit.toPlainText()))
+        assert len(shown) == 2 and shown[0] == _norm(slide)
+        assert Path(shown[1]).parent == Path(_norm(config.SNAPSHOT_DIR)) and "![" not in edit.toPlainText()
+        edit.show()
+        process_events(qapp, 100)
+        assert _magenta_pixels(edit.viewport()) > 100                 # really drawn, not a placeholder
+
+        database.save_notebook_text(pid, database.MAIN_NOTEBOOK_ID, edit.toMarkdown())   # as autosave does
+        stored = database.get_notebook_text(pid, database.MAIN_NOTEBOOK_ID)
+        print("stored:", repr(stored))
+        again.set_content_markdown(stored)                            # opened again
+        assert _pictures(again) == shown and "![" not in again.toPlainText()
+        # the exports find both pictures (HTML: embedded; JSON: by file name)
+        assert database._notebook_markdown_to_html(stored).count("data:image/") == 2
+        exported = json.loads(database.export_course_to_json(pid))
+        assert sorted(exported["course"]["notebook_pictures_base64"]) == sorted(Path(p).name for p in shown)
+    finally:
+        for widget in (card, edit, again):
+            dispose(qapp, widget)
+
+
+def test_notebook_pictures_saved_as_text_by_1_0_0_are_pictures_again(qapp, tmp_path):
+    """Notebooks written with 1.0.0 in such a folder hold the picture as escaped text, its path
+    broken over lines; they show the picture again (and are saved fixed the next time)."""
+    from PyQt6.QtWidgets import QTextEdit
+    from ui.quick_note import QuickNoteBar
+    from ui.smart_notes_workspace import CourseNotebookEdit
+    pid, _note, slide = _course_with_a_slide_note(tmp_path)
+    from PyQt6.QtWidgets import QWidget
+    old = QTextEdit()
+    edit = CourseNotebookEdit()
+    edit.resize(700, 600)
+    host = QWidget()
+    host.resize(900, 700)
+    bar = QuickNoteBar(host, floating=False)
+    try:
+        old.setMarkdown("Before\n\n![Screenshot](" + Path(slide).resolve().as_posix() + ")\n\nAfter\n")
+        stored = old.toMarkdown()                                     # what 1.0.0 saved
+        print("1.0.0 stored:", repr(stored))
+        assert "\\![Screenshot]" in stored and not _pictures(old)
+        database.save_notebook_text(pid, database.MAIN_NOTEBOOK_ID, stored)
+        edit.set_content_markdown(database.get_notebook_text(pid, database.MAIN_NOTEBOOK_ID))
+        assert _pictures(edit) == [_norm(slide)]
+        assert edit.toPlainText().replace("\ufffc", "").split() == ["Before", "After"]
+        bar.open_notebook(pid, database.get_notebooks(pid)[0], 1, "Spaces course")
+        assert _pictures(bar.preview) == [_norm(slide)]               # the quick-note preview too
+    finally:
+        for widget in (old, edit, host):
+            dispose(qapp, widget)
+
+
 # --- quick notes (keys 1-9) --------------------------------------------------------------------
 
 def test_quick_note_keys_open_the_bar_add_the_text_and_hand_back_the_keys(qapp, real_db):

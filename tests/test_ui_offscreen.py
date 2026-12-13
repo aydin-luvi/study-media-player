@@ -89,6 +89,42 @@ def test_ctrl_enter_saves_note_in_drawer(window, qapp):
     assert notes[-1]["note_text"].startswith("Seeing")
 
 
+def test_an_unexpected_error_is_shown_not_only_logged(window, qapp, tmp_path, monkeypatch):
+    """An error nobody planned for (here: an export into a folder that does not exist) went to
+    the log file only: the save dialog closed and nothing else happened. It is now said in a
+    message, once (the same error again shows nothing more)."""
+    import main
+    from PyQt6.QtWidgets import QApplication, QFileDialog
+    from ui.custom_dialogs import DarkMessageBox
+    monkeypatch.setattr(sys, "excepthook", main._crash_logger)
+    monkeypatch.setattr(main, "_errors_shown", set(), raising=False)
+    target = tmp_path / "folder that is not there" / "cards.tsv"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), "")))
+    window.notes_widget.set_video(database.get_videos(70)[0]["id"], 70)
+    export = next(a for a in window.notes_widget.export_btn.menu().actions()
+                  if a.text() == "📇 Export as Flashcards (.tsv)...")
+
+    def messages():
+        return [w for w in QApplication.topLevelWidgets()
+                if isinstance(w, DarkMessageBox) and w.isVisible() and w.windowTitle() == "Something Went Wrong"]
+    try:
+        export.trigger()                       # through Qt, as a click on the menu item
+        process_events(qapp, 100)
+        shown = messages()
+        assert len(shown) == 1, "the error was not shown"
+        text = " ".join(lbl.text() for lbl in shown[0].findChildren(type(window.top_logo)))
+        assert "FileNotFoundError" in text and str(config.LOG_PATH) in text
+        shown[0].close()
+        process_events(qapp, 50)
+        export.trigger()                       # the same error again: no second message
+        process_events(qapp, 100)
+        assert messages() == []
+    finally:
+        for box in messages():
+            box.close()
+        process_events(qapp, 50)
+
+
 def test_settings_are_applied_to_controls(qapp, real_db):
     database.set_setting("skip_seconds", "30")
     database.set_setting("autoplay_next", "false")
@@ -200,6 +236,7 @@ def test_a_dropped_picture_file_is_copied_into_the_library(qapp, tmp_path):
     changed the original. The notebook now gets a copy in the library; a picture that is already
     in the library is linked as before."""
     import re
+    import notebook_links
     from PyQt6.QtCore import QMimeData, QUrl
     from ui.smart_notes_workspace import CourseNotebookEdit
     picture = tmp_path / "chart.png"
@@ -211,7 +248,7 @@ def test_a_dropped_picture_file_is_copied_into_the_library(qapp, tmp_path):
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(str(picture)), QUrl.fromLocalFile(str(in_library))])
         edit.insertFromMimeData(mime)
-        links = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", edit.toMarkdown())
+        links = [notebook_links.local_path(t) for t in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", edit.toMarkdown())]
         print("links:", links)
         assert len(links) == 2
         copied = Path(links[0])
@@ -1011,6 +1048,38 @@ def test_notebook_views_never_open_pictures_on_another_computer(qapp, real_db):
         dispose(qapp, bar)
 
 
+def test_the_quick_note_preview_never_reads_pictures_on_another_computer(qapp, monkeypatch):
+    """The quick-note preview sizes its pictures itself. That step opened every picture link of
+    the notebook as a file (QImage(name)) - also \\\\server\\share\\x.png, which on Windows
+    offers the user's sign-in to that server, although the preview's own loader refuses it."""
+    import notebook_links
+    import ui.quick_note as qn
+    opened = []
+    monkeypatch.setattr(qn, "QImage", lambda name="", *a: opened.append(str(name)) or QImage(), raising=False)
+    real_size = getattr(qn, "source_size", None)
+    monkeypatch.setattr(qn, "source_size", lambda path: opened.append(str(path)) or real_size(path),
+                        raising=False)
+    pid = database.create_playlist("Course")
+    mine = config.SNAPSHOT_DIR / "mine.png"
+    QImage(40, 30, QImage.Format.Format_RGB32).save(str(mine), "PNG")
+    database.save_notebook_text(pid, database.MAIN_NOTEBOOK_ID, "\n\n".join([
+        "![Screenshot](//attacker.example/share/a.png)",
+        "![Screenshot](file://attacker.example/share/b.png)",
+        notebook_links.image_link(mine.resolve().as_posix())]))
+    from PyQt6.QtWidgets import QWidget
+    host = QWidget()
+    host.resize(900, 700)
+    bar = qn.QuickNoteBar(host, floating=False)
+    try:
+        bar.open_notebook(pid, database.get_notebooks(pid)[0], 1, "Course")
+        process_events(qapp, 50)
+        print("opened:", opened)
+        assert not [p for p in opened if database.is_network_path(p) or "attacker" in p]
+        assert [p for p in opened if p.endswith("mine.png")]          # the library's picture is sized
+    finally:
+        dispose(qapp, host)
+
+
 def test_opening_an_export_menu_saves_notebook_typing_first(qapp, real_db):
     """Course exports include the notebooks; typing still waiting for its 400 ms save is written
     as soon as an export menu opens (the .odt export already did this, the others did not)."""
@@ -1149,6 +1218,31 @@ def test_slide_studio_fits_a_laptop_screen(qapp, tmp_path):
                         for c in studio.findChildren(QComboBox) if c.isVisible()
                         and c.width() < c.minimumSizeHint().width()]
             assert squeezed == [], (width, squeezed)
+    finally:
+        dispose(qapp, studio)
+
+
+def test_slide_studio_bold_and_italic_buttons_show_their_letters(qapp, tmp_path):
+    """The studio's B and I buttons (26 px wide) showed as an empty blue and an empty grey square
+    (the README picture): the theme's 14 px padding on each side left no room for the letter, and
+    the mathematical letters they used are missing in many fonts."""
+    from ui.snapshot_editor_dialog import SnapshotEditorDialog
+    from ui.styles import DARK_THEME
+    qapp.setStyleSheet(DARK_THEME)                  # as the main window does for the whole app
+    picture = tmp_path / "slide.png"
+    QImage(1280, 720, QImage.Format.Format_RGB32).save(str(picture), "PNG")
+    studio = SnapshotEditorDialog(str(picture))
+    try:
+        studio.resize(1400, 800)
+        studio.show()
+        process_events(qapp, 50)
+        for button in (studio.btn_bold, studio.btn_italic):
+            img = button.grab().toImage()
+            bg = img.pixelColor(img.width() // 2, 4)                     # inside, above the letter
+            ink = sum(1 for x in range(4, img.width() - 4) for y in range(4, img.height() - 4)
+                      if abs(img.pixelColor(x, y).lightness() - bg.lightness()) > 90)
+            print(repr(button.text()), "letter pixels:", ink)
+            assert ink >= 12, (button.text(), ink)
     finally:
         dispose(qapp, studio)
 
@@ -1609,7 +1703,7 @@ def test_removing_the_playing_lesson_or_its_course_closes_it(qapp, sample_librar
         assert w.notes_widget.current_video_id is None
 
         # A note for a lesson that is gone (e.g. removed by another window of the drawer's view)
-        w.notes_widget.current_video_id = lessons[1]["id"]
+        w.notes_widget.set_video(lessons[1]["id"])
         w.notes_widget.note_edit.setPlainText("keep me")
         w.notes_widget._on_save_note()
         assert warned and "no longer in the library" in warned[-1][1]
@@ -1806,3 +1900,379 @@ def test_a_course_name_already_used_is_asked_about(qapp, real_db, monkeypatch, t
         assert "Week 1" in titles and "Week 1 (2)" in titles
     finally:
         dispose(qapp, mgr)
+
+
+def test_course_library_import_of_a_folder_that_already_is_a_course(qapp, tmp_path, monkeypatch):
+    """Course Library → Import Folder made a second course of a folder that already was one
+    ("Week 1 (2)", the same videos twice, progress and notes split between them); the playlist's
+    own Import Folder and dragging a folder already reused the course."""
+    from PyQt6.QtWidgets import QFileDialog
+    from ui.course_manager_dialog import CourseManagerDialog
+    from ui.custom_dialogs import DarkMessageBox
+    database.initialize()
+    folder = tmp_path / "Week 1"
+    folder.mkdir()
+    (folder / "01 start.mp4").write_bytes(b"x")
+    shown = []
+    monkeypatch.setattr(DarkMessageBox, "information", classmethod(lambda cls, *a, **k: shown.append(a[1:]) or 0))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(folder)))
+    mgr = CourseManagerDialog(None)
+    try:
+        mgr._on_import_folder()
+        assert [p["title"] for p in database.get_all_playlists()] == ["Week 1"]
+        (folder / "02 next.mp4").write_bytes(b"x")
+        mgr._on_import_folder()                               # the same folder again
+        courses = database.get_all_playlists()
+        assert [p["title"] for p in courses] == ["Week 1"]
+        assert [v["file_name"] for v in database.get_videos(courses[0]["id"])] == ["01 start.mp4", "02 next.mp4"]
+        assert "already" in shown[-1][1]
+    finally:
+        dispose(qapp, mgr)
+
+
+# --- audit 2 (2026-12-13): views, shortcuts, drawer and Notes Hub in step ----------------------
+
+def _key(qapp, w, key, mod=Qt.KeyboardModifier.NoModifier):
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+    QTest.keyClick(QApplication.focusWidget() or w, key, mod)
+    process_events(qapp, 60)
+
+
+def test_every_shortcut_works_in_fullscreen_and_w_g_go_back(qapp, window, monkeypatch):
+    """Qt switches off the shortcuts of a hidden menu bar, and fullscreen hides it: G, Shift+N /
+    Shift+P, Ctrl+R, F1, ... did nothing there, and Shift+N opened the notes drawer (the window's
+    own N). W (and now G) pressed again goes back to the player, as F1's list says; W did not."""
+    from ui.course_manager_dialog import CourseManagerDialog
+    from ui.custom_dialogs import DarkMessageBox
+    from ui.help_dialogs import ShortcutsDialog
+    from ui.settings_dialog import SettingsDialog
+    for cls in (ShortcutsDialog, SettingsDialog, CourseManagerDialog):
+        monkeypatch.setattr(cls, "exec", lambda self, *a: 0)          # modal: would wait for a click
+    for name in ("information", "warning", "critical", "question"):
+        monkeypatch.setattr(DarkMessageBox, name, classmethod(lambda cls, *a, **k: 0))
+    w = window
+    fired = []
+    for act in w.actions():
+        act.triggered.connect(lambda *_, a=act: fired.append(a.shortcut().toString()))
+    w.video_widget.setFocus()
+    _key(qapp, w, Qt.Key.Key_W)
+    assert w.view_stack.currentIndex() == 2
+    w.smart_notes_workspace.setFocus()                 # not in a text field
+    _key(qapp, w, Qt.Key.Key_W)
+    assert w.view_stack.currentIndex() == 0, "W again goes back to the player"
+    _key(qapp, w, Qt.Key.Key_G)
+    assert w.view_stack.currentIndex() == 1
+    _key(qapp, w, Qt.Key.Key_G)
+    assert w.view_stack.currentIndex() == 0, "G again goes back to the player"
+
+    w._toggle_fullscreen()
+    process_events(qapp, 300)
+    assert w.isFullScreen() and not w.menuBar().isVisible()
+    w.video_widget.setFocus()
+    drawer_before = w.notes_widget.isVisible()
+    fired.clear()
+    for key, mod in ((Qt.Key.Key_N, Qt.KeyboardModifier.ShiftModifier),
+                     (Qt.Key.Key_P, Qt.KeyboardModifier.ShiftModifier),
+                     (Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier),
+                     (Qt.Key.Key_F1, Qt.KeyboardModifier.NoModifier),
+                     (Qt.Key.Key_Comma, Qt.KeyboardModifier.ControlModifier),
+                     (Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)):
+        w.activateWindow()
+        w.video_widget.setFocus()
+        _key(qapp, w, key, mod)
+    print("fired in fullscreen:", fired)
+    assert fired == ["Shift+N", "Shift+P", "Ctrl+R", "F1", "Ctrl+,", "Ctrl+M"]
+    assert w.notes_widget.isVisible() == drawer_before                # Shift+N is not N
+    if w.isFullScreen():
+        w.video_widget.setFocus()
+        _key(qapp, w, Qt.Key.Key_G)
+        assert w.view_stack.currentIndex() == 1
+        w._toggle_fullscreen()
+        process_events(qapp, 300)
+
+
+def test_playlist_and_notes_buttons_from_the_grid_or_hub_show_their_panel(qapp, window):
+    """On the grid, the header's "Playlist (P)" (lit, as the playlist was on) went back to the
+    player and HID the playlist; N in the Notes Hub did the same to the notes drawer."""
+    w = window
+    w._set_playlist_visible(True)
+    w._switch_to_grid_view()
+    process_events(qapp, 50)
+    w.btn_sidebar_toggle.click()
+    process_events(qapp, 100)
+    assert w.view_stack.currentIndex() == 0 and w.playlist_widget.isVisible()
+    assert w.btn_sidebar_toggle.isChecked() and w.btn_player_view.isChecked()
+    w._set_notes_visible(True)
+    w._switch_to_notes_workspace()
+    process_events(qapp, 50)
+    w.btn_notes_toggle.click()
+    process_events(qapp, 100)
+    assert w.view_stack.currentIndex() == 0 and w.notes_widget.isVisible()
+    assert not w.btn_notes_workspace.isChecked()
+    w.btn_notes_toggle.click()                            # on the player it still toggles
+    process_events(qapp, 100)
+    assert not w.notes_widget.isVisible()
+
+
+def test_drawer_and_notes_hub_share_the_captured_slide_and_the_notes(qapp, window, monkeypatch):
+    """Alt+S puts the slide into both composers. Saved with a note in the drawer, it stayed
+    waiting in the Notes Hub, and the next note written there got the same slide again; a note
+    written, changed or deleted in one view stayed out of date in the other. Save without an open
+    lesson did nothing at all; it says why now (the text stays)."""
+    from ui.custom_dialogs import DarkMessageBox
+    told = []
+    monkeypatch.setattr(DarkMessageBox, "information", classmethod(lambda cls, *a, **k: told.append(a[2]) or 0))
+    w = window
+    w.playlist_widget.active_video_id = None           # no lesson open (the start offers one)
+    w._switch_to_notes_workspace()
+    process_events(qapp, 50)
+    w.smart_notes_workspace.note_input.setPlainText("typed before opening a lesson")
+    w.smart_notes_workspace._save_note()
+    assert told and "open a lesson first" in told[-1]
+    assert w.smart_notes_workspace.note_input.toPlainText() == "typed before opening a lesson"
+    w.smart_notes_workspace.note_input.clear()
+    w._switch_to_player_view()
+
+    video = database.get_videos(70)[0]
+    w.playlist_widget.set_active_video(video["id"])   # as when its lesson is open
+    w.notes_widget.set_video(video["id"], 70)
+    w.smart_notes_workspace.set_active_video(video["id"], 70)
+    slide = config.SNAPSHOT_DIR / "staged.png"
+    _make_slide(slide, "PNG")
+    w.notes_widget.set_staged_snapshot(str(slide))
+    w.smart_notes_workspace.set_staged_snapshot(str(slide))
+    before = len(database.search_notes(video_id=video["id"]))
+
+    w._set_notes_visible(True)
+    w.notes_widget.note_edit.setPlainText("written in the drawer")
+    w.notes_widget._on_save_note()
+    assert w.notes_widget.staged_snapshot_path is None
+    assert w.smart_notes_workspace.staged_snapshot_path is None, "the Hub still offered the saved slide"
+
+    w._switch_to_notes_workspace()
+    process_events(qapp, 100)
+    hub = w.smart_notes_workspace
+    hub.note_input.setPlainText("written in the Hub")
+    hub._save_note()
+    notes = database.search_notes(video_id=video["id"])
+    assert len(notes) == before + 2
+    newest = next(n for n in notes if n["note_text"] == "written in the Hub")
+    assert not (newest.get("snapshot_path") or "").strip(), "the slide was attached a second time"
+
+    w._switch_to_player_view()
+    process_events(qapp, 100)
+    listed = {c.note["id"] for c in w.notes_widget.card_list.listed()}
+    assert newest["id"] in listed, "the drawer did not show the note written in the Hub"
+    hub._on_delete_note(newest["id"])
+    listed = {c.note["id"] for c in w.notes_widget.card_list.listed()}
+    assert newest["id"] not in listed, "the drawer still showed the deleted note"
+
+
+def test_a_note_keeps_the_moment_where_writing_started(qapp, real_db):
+    """A note's time was the moment it was SAVED: typing for 40 s put it 40 s late, and a lesson
+    that changed meanwhile (autoplay) got the note. The moment is now set when writing starts
+    (or a slide is captured) and shown in orange; a click on the time takes the current moment;
+    an emptied box follows the player again. Both composers: the drawer and the Notes Hub."""
+    from ui.notes_widget import NotesWidget
+    from ui.smart_notes_workspace import SmartNotesWorkspace
+    lessons = database.get_videos(70)
+    first, second = lessons[0]["id"], lessons[1]["id"]
+    drawer, hub = NotesWidget(), SmartNotesWorkspace()
+    try:
+        for view, edit, save, set_lesson in ((drawer, drawer.note_edit, drawer._on_save_note, drawer.set_video),
+                                            (hub, hub.note_input, hub._save_note, hub.set_active_video)):
+            set_lesson(first, 70)
+            view.set_current_time(61_000)
+            edit.setPlainText("the idea I want to remember")
+            view.set_current_time(101_000)                   # 40 s of typing
+            assert view.moment.button.text().endswith("01:01") and view.moment.button.property("pinned")
+            set_lesson(second, 70)                           # autoplay opened the next lesson
+            view.set_current_time(5_000)
+            save()
+            note = max(database.search_notes(playlist_id=70), key=lambda n: n["id"])
+            print(type(view).__name__, "saved at", note["timestamp_ms"], "in lesson", note["video_id"])
+            assert (note["video_id"], note["timestamp_ms"], note["note_text"]) == (first, 61_000,
+                                                                                 "the idea I want to remember")
+            assert view.moment.button.text().endswith("00:05") and not view.moment.button.property("pinned")
+            # a click on the time takes the current moment; an emptied box follows the player again
+            edit.setPlainText("second thought")
+            view.set_current_time(9_000)
+            view.moment.button.click()
+            assert view.moment.video_and_time() == (second, 9_000)
+            edit.clear()
+            view.set_current_time(12_000)
+            assert view.moment.video_and_time() == (second, 12_000) and view.moment.button.text().endswith("00:12")
+    finally:
+        dispose(qapp, drawer)
+        dispose(qapp, hub)
+
+
+def test_slide_studio_undo_selection_clicks_and_keys(qapp, tmp_path, monkeypatch):
+    """The slide studio with real mouse and key events (audit 2026-12-13). Before: Undo took back
+    only the last shape drawn (a move, Delete or Clear could not be undone) and left the toolbar
+    on a shape that was gone; the floating toolbar stopped following after its first shape; a
+    click without a drag added an empty shape, also when it only deselected; a text followed the
+    mouse after OK; Ctrl snapped lines like Shift; Space pressed the tool button clicked last."""
+    from PyQt6.QtCore import QPoint, QPointF
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QDialog
+    import ui.snapshot_editor_dialog as sed
+    picture = tmp_path / "slide.png"
+    _make_slide(picture, "PNG")
+    monkeypatch.setattr(sed.DarkMessageBox, "question",
+                        classmethod(lambda cls, *a, **k: sed.DarkMessageBox.StandardButton.Yes))
+    studio = sed.SnapshotEditorDialog(str(picture))
+    canvas = studio.canvas
+    left = Qt.MouseButton.LeftButton
+
+    def at(x, y) -> QPoint:                       # a point of the picture, in the canvas
+        return canvas._image_to_widget_coords(QPointF(x, y)).toPoint()
+
+    def drag(a, b, mod=Qt.KeyboardModifier.NoModifier):
+        QTest.mousePress(canvas, left, mod, a)
+        for i in range(1, 6):
+            QTest.mouseMove(canvas, a + (b - a) * i / 5)
+        QTest.mouseRelease(canvas, left, mod, b)
+        process_events(qapp, 20)
+
+    def tool(kind):
+        button = next(b for b in studio.tool_group.buttons() if b.property("tool_type") == kind)
+        QTest.mouseClick(button, left)                          # a real click (it may take focus)
+        process_events(qapp, 10)
+
+    def shapes():
+        return [(x.tool_type, x.start_point.x(), x.start_point.y(), x.end_point.x(), x.end_point.y())
+                for x in canvas.strokes]
+
+    try:
+        studio.resize(1400, 860)
+        studio.show()
+        process_events(qapp, 100)
+        tool(sed.Stroke.TOOL_RECT)
+        drag(at(100, 100), at(200, 160))
+        drag(at(400, 220), at(520, 300))
+        assert len(canvas.strokes) == 2
+        first, second = canvas.strokes
+        # the floating toolbar follows the shape that is selected
+        QTest.mouseClick(canvas, left, pos=at(150, 130))
+        process_events(qapp, 20)
+        bar_at_first = canvas.floating_toolbar.pos()
+        QTest.mouseClick(canvas, left, pos=at(460, 260))
+        process_events(qapp, 20)
+        assert canvas.selected_stroke is second and canvas.floating_toolbar.pos() != bar_at_first
+        # a move is undone and redone; Undo lets go of the selection
+        before = QPointF(second.start_point)
+        drag(at(460, 260), at(500, 280))
+        assert second.start_point != before
+        studio._on_undo()
+        assert canvas.strokes[1].start_point == before and canvas.selected_stroke is None
+        assert not canvas.floating_toolbar.isVisible()
+        studio._on_redo()
+        assert canvas.strokes[1].start_point != before
+        # Delete and Clear are undone too, back to exactly what was there
+        drawn = shapes()
+        QTest.mouseClick(canvas, left, pos=at(150, 130))
+        QTest.keyClick(canvas, Qt.Key.Key_Delete)
+        assert len(canvas.strokes) == 1
+        QTest.keyClick(canvas, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        assert shapes() == drawn
+        studio._on_clear()
+        assert canvas.strokes == [] and canvas.selected_stroke is None
+        studio._on_undo()
+        assert shapes() == drawn
+        # clicks without a drag add nothing: one that deselects, and one with a size tool
+        QTest.mouseClick(canvas, left, pos=at(150, 130))
+        tool(sed.Stroke.TOOL_LONG_POSITION)
+        QTest.mouseClick(canvas, left, pos=at(600, 120))           # only deselects
+        tool(sed.Stroke.TOOL_RECT)
+        QTest.mouseClick(canvas, left, pos=at(600, 120))           # nothing to size
+        assert len(canvas.strokes) == 2, [s.tool_type for s in canvas.strokes]
+        # Ctrl is not Shift: a line drawn with Ctrl held keeps its angle
+        tool(sed.Stroke.TOOL_TRENDLINE)
+        QTest.keyPress(studio, Qt.Key.Key_Control)
+        drag(at(100, 320), at(300, 350), Qt.KeyboardModifier.ControlModifier)
+        QTest.keyRelease(studio, Qt.Key.Key_Control)
+        line = canvas.strokes[-1]
+        assert abs(line.end_point.y() - line.start_point.y()) > 15, "Ctrl snapped the line flat"
+        # a placed text stays where it was placed
+        monkeypatch.setattr(sed.TextEditorDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
+        monkeypatch.setattr(sed.TextEditorDialog, "get_data", lambda self: {
+            "text": "remember this", "font_size": 20, "font_family": "Sans", "font_bold": True,
+            "font_italic": False, "bg_style": "transparent", "color": QColor("#FFFFFF")})
+        tool(sed.Stroke.TOOL_TEXT)
+        QTest.mousePress(canvas, left, Qt.KeyboardModifier.NoModifier, at(300, 60))
+        placed = QPointF(canvas.strokes[-1].start_point)
+        QTest.mouseMove(canvas, at(500, 300))                      # the mouse button is up
+        process_events(qapp, 20)
+        assert canvas.strokes[-1].text == "remember this" and canvas.strokes[-1].start_point == placed
+        # Space after clicking a tool button pans; it does not press a button
+        tool(sed.Stroke.TOOL_PEN)
+        studio.activateWindow()
+        QTest.keyPress(qapp.focusWidget() or studio, Qt.Key.Key_Space)
+        assert canvas.is_space_pressed, f"Space went to {type(qapp.focusWidget()).__name__}"
+        QTest.keyRelease(qapp.focusWidget() or studio, Qt.Key.Key_Space)
+    finally:
+        studio._saved = True                                       # no "discard?" question
+        dispose(qapp, studio)
+
+
+def test_exports_start_in_documents_and_the_quick_note_closes_with_the_player(qapp, window, monkeypatch, tmp_path):
+    """Export save dialogs suggested a bare file name, so they opened in the current folder - the
+    program folder, where an export was deleted with the old version when a new one replaced it.
+    The quick-note bar is a window of its own on Windows / X11 and stayed over the grid / Hub."""
+    from PyQt6.QtWidgets import QFileDialog
+    from ui.custom_dialogs import export_start_path
+    import ui.settings_dialog as settings_dialog
+    start = export_start_path("study_player_backup.zip")
+    assert os.path.isabs(start) and Path(start).parent != Path.cwd() and Path(start).parent.is_dir()
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: asked.append(a[2]) or ("", "")))
+    dlg = settings_dialog.SettingsDialog()
+    try:
+        dlg._export_backup_zip()
+        assert asked == [start]
+    finally:
+        dispose(qapp, dlg)
+
+    w = window
+    w._switch_to_player_view()
+    w.video_widget.setFocus()
+    process_events(qapp, 30)
+    w.open_quick_note(1)
+    process_events(qapp, 50)
+    assert w.quick_note.isVisible()
+    w.btn_grid_view.click()
+    process_events(qapp, 50)
+    assert w.quick_note.isHidden(), "the quick-note bar stayed open over the grid"
+
+
+def test_several_opened_files_join_their_own_folders_courses(qapp, window, tmp_path, monkeypatch):
+    """One opened file makes its folder a course (or opens that course) and plays. Several files
+    (dragged in together, "Open with" on a selection) were added to whatever course the header
+    showed, even one that had nothing to do with them; now each goes to its own folder's course,
+    like one file. A file the player cannot open is not added to anything."""
+    from ui.custom_dialogs import DarkMessageBox
+    w = window
+    a, b = tmp_path / "Course A", tmp_path / "Course B"
+    for folder, names in ((a, ["01 intro.mp4", "02 next.mp4", "notes.txt"]), (b, ["01 other.mkv"])):
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_bytes(b"\x00")
+    shown = w.course_combo.currentData()
+    before = len(database.get_videos(shown))
+    played, told = [], []
+    monkeypatch.setattr(w, "_play_video", lambda v, resume=True: played.append(v["file_name"]))
+    monkeypatch.setattr(DarkMessageBox, "information", classmethod(lambda cls, p, t, text, *a: told.append(text) or 0))
+    w.open_paths([str(a / "02 next.mp4"), str(b / "01 other.mkv"), str(a / "notes.txt")])
+    process_events(qapp, 50)
+    course_a, course_b = database.course_for_folder(str(a)), database.course_for_folder(str(b))
+    assert course_a and course_b and shown not in (course_a, course_b)
+    assert [v["file_name"] for v in database.get_videos(course_a)] == ["01 intro.mp4", "02 next.mp4"]
+    assert [v["file_name"] for v in database.get_videos(course_b)] == ["01 other.mkv"]
+    assert len(database.get_videos(shown)) == before, "the course in the header got the files"
+    assert played == ["02 next.mp4"] and w.course_combo.currentData() == course_a
+    courses = len(database.get_all_playlists())
+    w.open_paths([str(a / "notes.txt")])
+    assert told and len(database.get_all_playlists()) == courses
+    assert "notes.txt" not in [v["file_name"] for v in database.get_videos(course_a)]

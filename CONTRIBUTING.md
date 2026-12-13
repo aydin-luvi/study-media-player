@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for helping Study Media Player. There are four ways to do it.
+Thank you for helping Study Media Player. There are three ways to do it.
 
 ## Report a problem
 
@@ -21,17 +21,6 @@ it privately.
 **Issues → New issue → "Idea".** Describe what you would like to do and why; a sketch or an
 example from another program helps.
 
-## Improve a translation
-
-The player's texts are written in English in the code and translated in `translations/`:
-`tr.json` maps every English text to its Turkish version. To correct a Turkish text, change
-its right-hand side; keep the `{names}` in braces as they are (the player puts a course name or
-a number there). `python3 tools/translations.py` lists texts without a translation and any
-`{name}` that does not match.
-
-A new language: copy `tr.json` to the language's code (`de.json`, `fr.json`, ...), translate the
-right-hand sides, add the language to `LANGUAGES` in `i18n.py`, and open a pull request.
-
 ## Change the code
 
 For anything bigger than a small fix, please open an issue first, so we can agree on the idea
@@ -47,8 +36,8 @@ before you spend time on it. Then:
    The tests use a throw-away library folder and never touch your own.
 4. Never put real course names, notes or video files into tests or screenshots: use the
    made-up sample course (`tests/sample_library.py`).
-5. A text the user sees goes through `tr("...")` (see `i18n.py`), with a Turkish version in
-   `translations/tr.json`; `tests/test_translations.py` checks that none is missing.
+5. A text the user sees goes inside `tr("...")` (see `i18n.py`), written in English. You do not
+   need to translate it.
 6. Keep the change focused, and say in the pull request what it changes and why.
 
 Contributions are licensed under the GNU GPL v3 or later, like the rest of the project

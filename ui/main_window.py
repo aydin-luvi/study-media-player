@@ -4,7 +4,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget, QFileDialog, QLabel,
     QComboBox, QPushButton, QSplitter, QButtonGroup, QApplication, QSizePolicy, QStyle,
-    QStyleOptionComboBox, QStylePainter, QMenu
+    QStyleOptionComboBox, QStylePainter, QMenu, QAbstractItemView, QAbstractSlider, QAbstractButton
 )
 from PyQt6.QtCore import Qt, QTimer, QEvent, QPoint, QRect, QAbstractNativeEventFilter, QSize
 from PyQt6.QtGui import QAction, QKeySequence, QKeyEvent, QCursor, QShortcut
@@ -375,12 +375,12 @@ class MainWindow(QMainWindow):
         
         notes_ws_act = QAction(tr("📝 Smart Notes Workspace"), self)
         notes_ws_act.setShortcut(QKeySequence("W"))
-        notes_ws_act.triggered.connect(self._switch_to_notes_workspace)
+        notes_ws_act.triggered.connect(self._toggle_notes_workspace)      # again: back to the player
         view_menu.addAction(notes_ws_act)
 
         toggle_grid_act = QAction(tr("⊞ Course Grid Overview"), self)
         toggle_grid_act.setShortcut(QKeySequence("G"))
-        toggle_grid_act.triggered.connect(self._switch_to_grid_view)
+        toggle_grid_act.triggered.connect(self._toggle_view_mode)          # again: back to the player
         view_menu.addAction(toggle_grid_act)
 
         toggle_sidebar_act = QAction(tr("📑 Toggle Playlist Sidebar"), self)
@@ -493,6 +493,19 @@ class MainWindow(QMainWindow):
         about_act = QAction(tr("🦉 About Study Media Player"), self)
         about_act.triggered.connect(self._show_about)
         help_menu.addAction(about_act)
+
+        # Every shortcut belongs to the window as well: Qt switches off the shortcuts of a hidden
+        # menu bar, and fullscreen hides it (G, Shift+N / Shift+P, Ctrl+R, Ctrl+O, F1, ... did
+        # nothing there, and Shift+N opened the notes drawer through keyPressEvent's N).
+        def with_shortcuts(menu):
+            for act in menu.actions():
+                if act.menu() is not None:
+                    yield from with_shortcuts(act.menu())
+                elif not act.shortcut().isEmpty():
+                    yield act
+        for menu_act in menu_bar.actions():
+            if menu_act.menu() is not None:
+                self.addActions(list(with_shortcuts(menu_act.menu())))
 
     def _init_ui(self):
         central_widget = QWidget(self)
@@ -788,13 +801,18 @@ class MainWindow(QMainWindow):
         self.playlist_widget.video_selected.connect(self._play_video)
         self.playlist_widget.lesson_removed.connect(lambda _id: self._close_lesson_if_removed())
         self.playlist_widget.playlist_created.connect(self._on_playlist_created_externally)
+        self.playlist_widget.progress_reset.connect(self._lesson_progress_reset)
         self.grid_overview_widget.video_selected.connect(self._play_video)
-        self.grid_overview_widget.switch_to_player_requested.connect(lambda: self.view_stack.setCurrentIndex(0))
+        # (only the page used to change: the header still showed the grid, the controls bar
+        # stayed hidden until the mouse moved)
+        self.grid_overview_widget.switch_to_player_requested.connect(self._switch_to_player_view)
 
         # Study Notes Sidebar & Smart Notes Workspace
         self.notes_widget.seek_requested.connect(self.player.seek_to_ms)
         self.notes_widget.play_video_requested.connect(self._on_notes_play_video)
-        self.notes_widget.close_requested.connect(lambda: self.notes_widget.setVisible(False))
+        # The drawer's ✕: like N (it used to leave the header's Notes button on, and the drawer
+        # came back after fullscreen)
+        self.notes_widget.close_requested.connect(self._close_notes_drawer)
         self.notes_widget.capture_snapshot_requested.connect(self._on_capture_snapshot)
         self.notes_widget.add_snapshot_for_note_requested.connect(self._on_add_snapshot_to_note)
         
@@ -802,6 +820,12 @@ class MainWindow(QMainWindow):
         self.smart_notes_workspace.play_video_requested.connect(self._on_notes_play_video)
         self.smart_notes_workspace.capture_snapshot_requested.connect(self._on_capture_snapshot)
         self.smart_notes_workspace.add_snapshot_for_note_requested.connect(self._on_add_snapshot_to_note)
+        # The drawer and the Hub list the same notes and wait with the same captured slide
+        drawer, hub = self.notes_widget, self.smart_notes_workspace
+        drawer.notes_changed.connect(hub.refresh_notes)          # (the Hub waits until it is shown)
+        hub.notes_changed.connect(drawer.refresh_notes)
+        drawer.staged_snapshot_changed.connect(lambda path: self._mirror_staged_snapshot(hub, path))
+        hub.staged_snapshot_changed.connect(lambda path: self._mirror_staged_snapshot(drawer, path))
 
         # Thumbnail Worker -> Playlist Delegate
         self.thumb_worker.thumbnail_ready.connect(self.playlist_widget.on_thumbnail_ready)
@@ -1007,6 +1031,7 @@ class MainWindow(QMainWindow):
         dlg = CourseManagerDialog(self, active_playlist_id=curr_p_id, before_change=self._persist_study_state)
         dlg.course_selected.connect(self._on_course_manager_selected)
         dlg.courses_updated.connect(self._on_course_manager_updated)
+        dlg.progress_reset.connect(self._lesson_progress_reset)
         dlg.courses_merged.connect(self._on_courses_merged)
         dlg.exec()
 
@@ -1053,6 +1078,15 @@ class MainWindow(QMainWindow):
         self._populate_course_dropdown()
         self.playlist_widget.refresh_list()
         self.grid_overview_widget.refresh_grid()
+
+    def _lesson_progress_reset(self, video_ids: list):
+        """Reset Progress of the lesson in the player (or of its course): it starts over from the
+        beginning. It used to play on and save its place again a moment later - the reset was
+        undone without a word."""
+        current = self.player.current_video
+        if current and current.get("id") in video_ids:
+            self.player.seek_to_ms(0)
+            self.controls_widget.set_position(0, 0.0)
 
     def _close_lesson_if_removed(self):
         """The lesson in the player was removed from the library (its course deleted, or the
@@ -1121,65 +1155,52 @@ class MainWindow(QMainWindow):
                 self.course_combo.setCurrentIndex(idx)
             return
 
-        # If a single media file is opened (e.g. double clicked in Explorer / Open With)
-        if len(paths) == 1 and os.path.isfile(paths[0]):
-            single_file = Path(paths[0])
-            parent_dir = single_file.parent
-            folder_name = parent_dir.name or tr("Opened Videos")
-            
-            # Find all media files in the same directory
-            all_siblings = [
-                str(p) for p in parent_dir.iterdir() 
-                if p.is_file() and p.suffix.lower() in config.SUPPORTED_EXTENSIONS
-            ]
-            all_siblings.sort(key=config.natural_sort_key)
-            
-            # Find the course bound to this folder (or a same-named course without a folder)
-            parent_norm = _norm(str(parent_dir.resolve()))
-            all_pls = database.get_all_playlists()
-            existing_pl = next((pl['id'] for pl in all_pls
-                                if pl.get('folder_path') and _norm(pl['folder_path']) == parent_norm), None)
-            if existing_pl is None:
-                existing_pl = next((pl['id'] for pl in all_pls
-                                    if not pl.get('folder_path') and pl.get('title') == folder_name), None)
-
-            curr_p_id = existing_pl or database.create_playlist(folder_name, str(parent_dir.resolve()),
-                                                                unique_title=True)
-            database.add_videos_to_playlist(curr_p_id, all_siblings if all_siblings else [str(single_file)])
-            self._populate_course_dropdown()
-            idx = self.course_combo.findData(curr_p_id)
-            if idx >= 0:
-                self.course_combo.setCurrentIndex(idx)
-            self._load_active_course(curr_p_id)
-
-            target_norm = _norm(str(single_file.resolve()))
-            vids = database.get_videos(curr_p_id)
-            matching = [v for v in vids if _norm(v['file_path']) == target_norm]
-            if matching:
-                self._play_video(matching[0], resume=True)
-            elif vids:
-                self._play_video(vids[0], resume=True)
+        # Files (double-clicked in the file manager, "Open with", dragged in, handed over by a
+        # second launch): each joins the course of its own folder - made when the folder has none -
+        # together with the folder's other lessons, and the first one plays. One file always did
+        # this; several files used to be added to whatever course the header showed, even one that
+        # had nothing to do with them.
+        files = [p for p in paths if os.path.isfile(p) and Path(p).suffix.lower() in config.SUPPORTED_EXTENSIONS]
+        if not files:
+            DarkMessageBox.information(self, tr("Open Files"),
+                                       tr("None of these is a video or audio file the player can open."))
             return
-            
-        curr_p_id = self.course_combo.currentData()
-        if not curr_p_id:
-            curr_p_id = database.create_playlist(tr("Quick Play"), unique_title=True)
-            self._populate_course_dropdown()
-            idx = self.course_combo.findData(curr_p_id)
-            if idx >= 0:
-                self.course_combo.setCurrentIndex(idx)
+        by_folder = {}
+        for f in files:
+            by_folder.setdefault(str(Path(f).resolve().parent), []).append(str(Path(f).resolve()))
+        all_pls = database.get_all_playlists()
+        first_course = None
+        for folder, chosen in by_folder.items():
+            folder_name = Path(folder).name or tr("Opened Videos")
+            # the course bound to this folder (or a same-named course without a folder)
+            p_id = next((pl['id'] for pl in all_pls
+                         if pl.get('folder_path') and _norm(pl['folder_path']) == _norm(folder)), None)
+            if p_id is None:
+                p_id = next((pl['id'] for pl in all_pls
+                             if not pl.get('folder_path') and pl.get('title') == folder_name), None)
+            if p_id is None:
+                p_id = database.create_playlist(folder_name, folder, unique_title=True)
+                all_pls = database.get_all_playlists()
+            siblings = [str(q) for q in Path(folder).iterdir()
+                        if q.is_file() and q.suffix.lower() in config.SUPPORTED_EXTENSIONS]
+            # the folder's other lessons as a folder read again (lessons removed from the course
+            # stay out); the files that were opened are the user's own choice
+            database.add_videos_to_playlist(p_id, siblings, keep_removed_out=True)
+            database.add_videos_to_playlist(p_id, chosen)
+            first_course = first_course or p_id
 
-        valid_files = [p for p in paths if Path(p).suffix.lower() in config.SUPPORTED_EXTENSIONS]
-        if valid_files:
-            database.add_videos_to_playlist(curr_p_id, valid_files)
-            self._load_active_course(curr_p_id)
-            target_norm = _norm(str(Path(valid_files[0]).resolve()))
-            vids = database.get_videos(curr_p_id)
-            matching = [v for v in vids if _norm(v['file_path']) == target_norm]
-            if matching:
-                self._play_video(matching[0], resume=True)
-            elif vids:
-                self._play_video(vids[-1], resume=True)
+        self._populate_course_dropdown()
+        idx = self.course_combo.findData(first_course)
+        if idx >= 0:
+            self.course_combo.setCurrentIndex(idx)
+        self._load_active_course(first_course)
+        target_norm = _norm(str(Path(files[0]).resolve()))
+        vids = database.get_videos(first_course)
+        matching = [v for v in vids if _norm(v['file_path']) == target_norm]
+        if matching:
+            self._play_video(matching[0], resume=True)
+        elif vids:
+            self._play_video(vids[0], resume=True)
 
     def _open_file_dialog(self):
         """Opens file picker to play any standalone video or audio file from computer."""
@@ -1194,11 +1215,14 @@ class MainWindow(QMainWindow):
         playlist_id = self.course_combo.currentData()
         if not playlist_id:
             return
-        videos = database.get_videos(playlist_id)
+        # Only lessons whose files are here (it could pick a missing one: a "not found" message
+        # instead of a lesson), preferably not completed (it used a fixed 90 %, not the lesson's
+        # completed mark) and not the one already loaded
+        videos = [v for v in database.get_videos(playlist_id) if os.path.isfile(v.get('file_path', ''))]
         if not videos:
             return
         import random
-        unwatched = [v for v in videos if v.get('progress_pct', 0) < 90.0 and v['id'] != self.playlist_widget.active_video_id]
+        unwatched = [v for v in videos if not v.get('is_completed') and v['id'] != self.playlist_widget.active_video_id]
         chosen = random.choice(unwatched if unwatched else videos)
         self._play_video(chosen, resume=True)
 
@@ -1230,6 +1254,19 @@ class MainWindow(QMainWindow):
                    "Relocate Folder… and pick the folder where the videos are now. Progress and "
                    "notes are kept.").format(file_path=file_path)
             )
+            return
+
+        # The lesson that is already in the player (a double click sends a click first; the grid
+        # a click and an activation): it plays on where it is. It used to be opened a second
+        # time - a black picture, then a jump back to the saved place. "Play from beginning"
+        # (resume=False), an ended lesson and the paused startup lesson still open it.
+        current = self.player.current_video
+        if (resume and current and current.get("id") == fresh_vid["id"]
+                and current.get("file_path") == file_path and self._startup_lesson is None
+                and not self.player.cueing and not self.player.has_ended()):
+            self._switch_to_player_view()
+            if not self.player.is_playing_or_starting():
+                self.player.play()
             return
 
         # Settings → "Auto-resume playback from last position"
@@ -1339,27 +1376,26 @@ class MainWindow(QMainWindow):
             self.fullscreen_timer.stop()
 
     def _toggle_sidebar(self):
-        """Toggles the right-side Playlist Sidebar (P)."""
+        """Toggles the right-side Playlist Sidebar (P). From the grid or the Notes Hub it goes
+        back to the player with the playlist shown (it used to hide a playlist that was on)."""
         if self.view_stack.currentIndex() != 0:
-            self.view_stack.setCurrentIndex(0)
-            self.btn_player_view.setChecked(True)
-            self.btn_grid_view.setChecked(False)
-
-        is_vis = not self.playlist_widget.isVisible()
+            self._switch_to_player_view()
+            is_vis = True
+        else:
+            is_vis = not self.playlist_widget.isVisible()
         if is_vis and self.notes_widget.isVisible() and not self._side_panels_fit():
             self._set_notes_visible(False)       # too narrow for both: one side panel at a time
-        self.playlist_widget.setVisible(is_vis)
-        self.btn_sidebar_toggle.setChecked(is_vis)
+        self._set_playlist_visible(is_vis)
         QTimer.singleShot(20, self._reposition_controls_overlay)
 
     def _toggle_notes(self):
-        """Toggles the Study Notes & Timestamped Bookmarks drawer (N)."""
+        """Toggles the Study Notes & Timestamped Bookmarks drawer (N); from the grid or the Notes
+        Hub: back to the player with the drawer shown."""
         if self.view_stack.currentIndex() != 0:
-            self.view_stack.setCurrentIndex(0)
-            self.btn_player_view.setChecked(True)
-            self.btn_grid_view.setChecked(False)
-
-        is_vis = not self.notes_widget.isVisible()
+            self._switch_to_player_view()
+            is_vis = True
+        else:
+            is_vis = not self.notes_widget.isVisible()
         if is_vis and self.playlist_widget.isVisible() and not self._side_panels_fit():
             self._set_playlist_visible(False)    # too narrow for both: one side panel at a time
         self._set_notes_visible(is_vis)
@@ -1367,13 +1403,26 @@ class MainWindow(QMainWindow):
             self.notes_widget.note_edit.setFocus()
         QTimer.singleShot(20, self._reposition_controls_overlay)
 
+    def _close_notes_drawer(self):
+        self._set_notes_visible(False)
+        QTimer.singleShot(20, self._reposition_controls_overlay)
+
     def _set_notes_visible(self, visible: bool):
-        self.notes_widget.setVisible(visible)
+        self._set_panel_visible(self.notes_widget, visible)
         self.btn_notes_toggle.setChecked(visible)
 
     def _set_playlist_visible(self, visible: bool):
-        self.playlist_widget.setVisible(visible)
+        self._set_panel_visible(self.playlist_widget, visible)
         self.btn_sidebar_toggle.setChecked(visible)
+
+    def _set_panel_visible(self, panel: QWidget, visible: bool):
+        """Shows or hides a side panel. A panel hidden while it had the keyboard focus gives it
+        to the video: Qt passed it on to the next widget, the course menu, which then took the
+        player's keys (Up/Down switched the course)."""
+        had_focus = not visible and panel.isAncestorOf(QApplication.focusWidget())
+        panel.setVisible(visible)
+        if had_focus:
+            self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _side_panels_fit(self) -> bool:
         """Room for the video column, the playlist and the notes drawer side by side. Below
@@ -1611,6 +1660,9 @@ class MainWindow(QMainWindow):
             self._fit_header()
         # 1. Global Application Media Key Interception (Headphones & Keyboards)
         if event.type() == QEvent.Type.KeyPress:
+            if self._is_player_key_taken_by(watched, event):
+                self.keyPressEvent(event)
+                return True
             key = event.key()
             if key in (Qt.Key.Key_MediaTogglePlayPause, Qt.Key.Key_MediaPlay, Qt.Key.Key_MediaPause,
                        Qt.Key.Key_MediaStop, Qt.Key.Key_Play, Qt.Key.Key_Pause, Qt.Key.Key_Stop):
@@ -1635,6 +1687,28 @@ class MainWindow(QMainWindow):
             if event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
                 self._on_video_mouse_activity()
         return super().eventFilter(watched, event)
+
+    # The player's keys that are not menu shortcuts. A list, menu button, slider or button with the
+    # keyboard focus took them for itself: after a click on a lesson the playlist jumped to a
+    # lesson starting with "K", "M" or "F", the course menu switched courses with Up/Down, the
+    # volume slider moved with the arrow keys (found 2026-12-13). Text fields keep them.
+    _PLAYER_KEYS = (Qt.Key.Key_K, Qt.Key.Key_M, Qt.Key.Key_F, Qt.Key.Key_Left, Qt.Key.Key_Right,
+                    Qt.Key.Key_Up, Qt.Key.Key_Down)
+    _ARROW_KEYS = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)
+
+    def _is_player_key_taken_by(self, watched, event) -> bool:
+        """A player key about to go to a widget of this window that would use it itself."""
+        if event.key() not in self._PLAYER_KEYS:
+            return False
+        if event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
+            return False
+        if not isinstance(watched, (QAbstractItemView, QComboBox, QAbstractSlider, QAbstractButton)):
+            return False
+        if watched.window() not in (self, getattr(self, "controls_widget", None)):
+            return False                         # dialogs and menus keep their keys
+        if event.key() in self._ARROW_KEYS and self.view_stack.currentIndex() != 0:
+            return False                         # the grid and the Notes Hub scroll with them
+        return True
 
     def mouseMoveEvent(self, event):
         self._on_video_mouse_activity()
@@ -1743,6 +1817,7 @@ class MainWindow(QMainWindow):
         self.btn_player_view.setChecked(False)
         self.btn_notes_workspace.setChecked(False)
         self.controls_widget.hide()
+        self._close_quick_note()
         self.grid_overview_widget.refresh_grid()
 
     def _switch_to_notes_workspace(self):
@@ -1759,6 +1834,7 @@ class MainWindow(QMainWindow):
         self.btn_player_view.setChecked(False)
         self.btn_grid_view.setChecked(False)
         self.controls_widget.hide()
+        self._close_quick_note()
 
     def _on_capture_snapshot(self):
         """Captures a high-res slide frame from video and loads it into note composers."""
@@ -1785,6 +1861,15 @@ class MainWindow(QMainWindow):
         if not self.notes_widget.isVisible() and self.view_stack.currentIndex() == 0:
             self._toggle_notes()
 
+    @staticmethod
+    def _mirror_staged_snapshot(view, path):
+        """The other composer follows: the slide saved with a note or removed there is not
+        waiting here any more; an annotated one shows its new picture."""
+        if path:
+            view.set_staged_snapshot(path)
+        else:
+            view._clear_staged_snapshot()
+
     def _on_player_cue_finished(self):
         if self._capture_when_cued:
             self._capture_when_cued = False
@@ -1799,32 +1884,54 @@ class MainWindow(QMainWindow):
             DarkMessageBox.information(self, tr("Snap Slide"), message)
 
     def _on_add_snapshot_to_note(self, note_id: int):
-        """Captures current video frame and appends it to an existing note."""
-        v_id = self.playlist_widget.active_video_id
-        if not v_id:
-            note = database.get_note_by_id(note_id)
-            if note:
-                v_id = note.get('video_id')
-        if not v_id:
-            DarkMessageBox.warning(self, tr("Add Screenshot"), tr("Please select or play a video first to capture frames."))
+        """"+ Slide" on a note card: the picture of the lesson in the player is added to the note.
+        A note of another lesson (the Hub's course timeline lists them all) is asked about first -
+        it used to get the other lesson's picture without a word - and when there is no picture,
+        it says why (it did nothing)."""
+        note = database.get_note_by_id(note_id)
+        current = self.player.current_video
+        if not note:
             return
-
+        if not current or not self.playlist_widget.active_video_id:
+            self._snapshot_unavailable(tr("Open a lesson first: + Slide adds the picture of the lesson in the player."))
+            return
+        if Path(current.get("file_path", "")).suffix.lower() in config.AUDIO_EXTENSIONS:
+            self._snapshot_unavailable(tr("This is an audio lesson: there is no picture to capture."))
+            return
+        if note.get("video_id") != current.get("id"):
+            lesson = database.get_video_by_id(note.get("video_id")) or {}
+            if DarkMessageBox.question(
+                    self, tr("Add Slide"),
+                    tr("The picture in the player is from “{playing}”, but this note belongs to "
+                       "“{lesson}”.\n\nAdd that picture to this note anyway?").format(
+                        playing=current.get("title", ""), lesson=lesson.get("title", ""))
+                    ) != DarkMessageBox.StandardButton.Yes:
+                return
         cur_pos = self.player.get_time()
-        snap_path = self.player.capture_snapshot(v_id, cur_pos)
-        if snap_path:
-            if self._startup_card_over_loaded_lesson():
-                self._reveal_started_lesson()
-            database.add_snapshot_to_note(note_id, snap_path)
-            self.notes_widget.refresh_notes()
-            self.smart_notes_workspace.refresh_notes()
-            if not self.notes_widget.isVisible() and self.view_stack.currentIndex() == 0:
-                self._toggle_notes()
+        snap_path = self.player.capture_snapshot(current["id"], cur_pos)
+        if not snap_path:
+            self._snapshot_unavailable(tr("No picture to capture yet: press Space to start the lesson, then + Slide."))
+            return
+        if self._startup_card_over_loaded_lesson():
+            self._reveal_started_lesson()
+        database.add_snapshot_to_note(note_id, snap_path)
+        self.notes_widget.refresh_notes()
+        self.smart_notes_workspace.refresh_notes()
+        if not self.notes_widget.isVisible() and self.view_stack.currentIndex() == 0:
+            self._toggle_notes()
 
     def _on_notes_play_video(self, video_id: int, timestamp_ms: int):
         """Plays the requested video from smart notes and seeks to bookmark timestamp."""
         v = database.get_video_by_id(video_id)
         if v:
             self._switch_to_player_view()
+            current = self.player.current_video
+            if current and current.get("id") == video_id and os.path.isfile(v.get("file_path", "")):
+                # The lesson in the player: a jump. It used to be opened again: the picture went
+                # black, the lesson showed its beginning, then jumped to the note.
+                self.player.seek_to_ms(timestamp_ms)
+                self.player.play()
+                return
             self._play_video(v, resume=False)
             # The jump belongs to this lesson only: if its file was missing (the lesson playing
             # before kept going) or another lesson starts within the delay, nothing jumps
@@ -1868,6 +1975,14 @@ class MainWindow(QMainWindow):
         else:
             bar.place(QRect(vw.mapToGlobal(QPoint(0, 0)), vw.size()))
 
+    def _close_quick_note(self):
+        """Leaving the player for the grid or the Notes Hub: the quick-note bar closes (keeping
+        what was typed). In window mode (Windows, X11) it is a window of its own and stayed on
+        top of the grid / Hub."""
+        bar = getattr(self, "quick_note", None)
+        if bar is not None and not bar.isHidden():    # (frame mode: hidden with the page)
+            bar.cancel()
+
     def _on_quick_note_closed(self):
         """Back to watching: keyboard shortcuts (Space, J, L, ...) reach the player again."""
         if self.quick_note.floating:
@@ -1875,10 +1990,18 @@ class MainWindow(QMainWindow):
         self.video_widget.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _toggle_view_mode(self):
-        if self.view_stack.currentIndex() == 0:
-            self._switch_to_grid_view()
-        else:
+        """G: the course grid; pressed in the grid, back to the player."""
+        if self.view_stack.currentIndex() == 1:
             self._switch_to_player_view()
+        else:
+            self._switch_to_grid_view()
+
+    def _toggle_notes_workspace(self):
+        """W: the Notes Hub; pressed in the Hub, back to the player (as F1 says)."""
+        if self.view_stack.currentIndex() == 2:
+            self._switch_to_player_view()
+        else:
+            self._switch_to_notes_workspace()
 
     def keyPressEvent(self, event: QKeyEvent):
         """Global Study Keyboard Shortcuts & Media Key Handlers."""
@@ -1981,24 +2104,18 @@ class MainWindow(QMainWindow):
             event.accept()
             return
             
-        # P: Playlist Sidebar Toggle
-        elif key == Qt.Key.Key_P:
+        # P / N / W (the menu's actions handle them; these only run without a modifier, so a
+        # Shift+N that reaches this point never opens the notes drawer)
+        elif key == Qt.Key.Key_P and not event.modifiers():
             self._toggle_sidebar()
             event.accept()
             return
-
-        # N: Notes Drawer
-        elif key == Qt.Key.Key_N:
+        elif key == Qt.Key.Key_N and not event.modifiers():
             self._toggle_notes()
             event.accept()
             return
-
-        # W: Smart Notes Workspace
-        elif key == Qt.Key.Key_W:
-            if self.view_stack.currentIndex() == 2:
-                self._switch_to_player_view()
-            else:
-                self._switch_to_notes_workspace()
+        elif key == Qt.Key.Key_W and not event.modifiers():
+            self._toggle_notes_workspace()
             event.accept()
             return
 

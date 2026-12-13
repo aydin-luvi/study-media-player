@@ -13,6 +13,7 @@ Settings > Library Folder > Change... opens LibraryFolderDialog in "change" mode
 takes effect after a restart (restart_application), because the folder is read once at start.
 This module must not import database or other UI modules that read config's paths on import.
 """
+import os
 import sys
 import threading
 from pathlib import Path
@@ -371,7 +372,9 @@ def restart_application() -> bool:
     from PyQt6.QtCore import QProcess
     import single_instance
     app = QApplication.instance()
-    args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+    # The program only, never the files it was started with: a video opened with "Open with"
+    # was opened again after the restart (and imported into a new, empty library)
+    args = [] if getattr(sys, "frozen", False) else [os.path.abspath(sys.argv[0])]
     app.closeAllWindows()                    # saves progress, releases VLC
     single_instance.release_active()        # else the new copy would hand over to us
     started = QProcess.startDetached(sys.executable, args)
@@ -453,7 +456,8 @@ class MoveProgressDialog(QDialog):
         with self._lock:
             done, total, name = self._state
         self.bar.setValue(int(1000 * done / total))
-        self.detail.setText(f"{loc._human(done)} of {loc._human(total)}" + (f"  -  {name}" if name else ""))
+        self.detail.setText(tr("{done} of {total}").format(done=loc._human(done), total=loc._human(total))
+                            + (f"  -  {name}" if name else ""))
         if not self._thread.is_alive():
             self._timer.stop()
             super().accept()

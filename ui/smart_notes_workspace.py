@@ -19,7 +19,8 @@ from PyQt6.QtGui import (
 import config
 from config import format_time
 import database
-from ui.custom_dialogs import DarkMessageBox, apply_dark_title_bar, take_safety_backup
+import notebook_links
+from ui.custom_dialogs import DarkMessageBox, apply_dark_title_bar, export_start_path, take_safety_backup
 from ui.image_cache import blocked_picture, blocked_picture_url, image_cache, source_size
 from ui.responsive_layouts import FlowLayout, TileGridLayout, VerticalListLayout, vertical_only
 from ui.snapshot_editor_dialog import SnapshotEditorDialog
@@ -61,10 +62,8 @@ def export_course_document_with_dialog(parent, playlist_id: int):
     playlist = database.get_playlist(playlist_id)
     if not playlist:
         return
-    folder = Path.home() / "Documents"
-    # Never default to the working directory: that can be the project folder (git)
-    folder = folder if folder.is_dir() else Path.home()
-    suggested = folder / tr("{title} - study notes.odt").format(title=database.safe_filename(playlist['title']))
+    # Never the working directory: that is the program folder (ui.custom_dialogs.export_start_path)
+    suggested = export_start_path(tr("{title} - study notes.odt").format(title=database.safe_filename(playlist['title'])))
     path, _ = QFileDialog.getSaveFileName(parent, tr("Save Course Document (.odt)"),
                                           str(suggested), tr("OpenDocument Text (*.odt)"))
     if not path:
@@ -89,6 +88,73 @@ def export_course_document_with_dialog(parent, playlist_id: int):
     lines += ["", tr("Open it now? Word processors open .odt files (OpenDocument text).")]
     if DarkMessageBox.question(parent, tr("Course Document Saved"), "\n".join(lines)) == DarkMessageBox.StandardButton.Yes:
         QDesktopServices.openUrl(QUrl.fromLocalFile(res["path"]))
+
+class NoteMoment:
+    """The moment of the lesson a note being written belongs to, shown on the composer's time
+    button. It follows the player until you start typing (or a slide waits in the composer),
+    then stays: typing for 40 s used to put the note 40 s after the moment it is about, and a
+    lesson that changed meanwhile (autoplay) got the note. A click on the button takes the
+    current moment instead."""
+
+    _STYLE = """
+        QPushButton { background-color: #0D1117; color: #58A6FF; font-weight: bold; font-size: 11px;
+                      border: 1px solid #1F6FEB; border-radius: 4px; padding: 3px 8px; }
+        QPushButton:hover { background-color: #161B22; }
+        QPushButton[pinned="true"] { color: #E3B341; border-color: #D29922; }
+    """
+
+    def __init__(self, button: QPushButton, label):
+        self.button, self._label = button, label        # label(ms) -> the button's text
+        self.now_video, self.now_ms = None, 0
+        self.pinned = None                                # (video_id, ms) while a note is written
+        button.setStyleSheet(self._STYLE)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.clicked.connect(self.take_now)
+        self._show()
+
+    def follow(self, video_id=..., ms: int = None):
+        """The player's lesson / position now (the button shows it unless a note is pinned)."""
+        if video_id is not ...:
+            self.now_video = video_id
+        if ms is not None:
+            self.now_ms = ms
+        if self.pinned is None:
+            self._show()
+
+    def pin(self):
+        """Writing started: the note keeps this moment."""
+        if self.pinned is None:
+            self.pinned = (self.now_video, self.now_ms)
+            self._show()
+
+    def unpin(self):
+        if self.pinned is not None:
+            self.pinned = None
+            self._show()
+
+    def take_now(self):
+        """The time button: the note gets the current moment."""
+        if self.pinned is not None:
+            self.pinned = (self.now_video, self.now_ms)
+        self._show()
+
+    def video_and_time(self):
+        return self.pinned if self.pinned is not None else (self.now_video, self.now_ms)
+
+    def _show(self):
+        _video, ms = self.video_and_time()
+        self.button.setText(self._label(ms))
+        pinned = self.pinned is not None
+        self.button.setToolTip(
+            tr("The note gets this moment of the lesson: it was set when you started writing. "
+               "Click to take the current moment instead.") if pinned else
+            tr("The note gets the moment of the lesson where you start writing it."))
+        if self.button.property("pinned") != pinned:
+            self.button.setProperty("pinned", pinned)
+            self.button.style().unpolish(self.button)
+            self.button.style().polish(self.button)
+
 
 class ImageViewerDialog(QDialog):
     """Full-size high-res slide/snapshot image preview modal with annotation support."""
@@ -196,7 +262,7 @@ class DraggableImageLabel(QLabel):
                     posix = Path(self.image_path).resolve().as_posix()
                     mime.setUrls([QUrl.fromLocalFile(self.image_path)])
                     mime.setImageData(QImage(self.image_path))
-                    mime.setText("![Screenshot]({posix})".format(posix=posix))
+                    mime.setText(notebook_links.image_link(posix))
                     drag.setMimeData(mime)
                     pix = QPixmap(self.image_path).scaled(140, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
                     drag.setPixmap(pix)
@@ -359,7 +425,7 @@ class CourseNotebookEdit(QTextEdit):
 
                 posix_path = target_path.resolve().as_posix()
                 cursor = self.textCursor()
-                cursor.insertMarkdown(f"\n\n![Screenshot]({posix_path})\n\n")
+                cursor.insertMarkdown(f"\n\n{notebook_links.image_link(posix_path)}\n\n")
                 self.adjust_image_widths()
                 return
 
@@ -385,7 +451,7 @@ class CourseNotebookEdit(QTextEdit):
                         continue
                 posix_path = picture.resolve().as_posix()
                 cursor = self.textCursor()
-                cursor.insertMarkdown(f"\n\n![Screenshot]({posix_path})\n\n")
+                cursor.insertMarkdown(f"\n\n{notebook_links.image_link(posix_path)}\n\n")
                 inserted = True
             if inserted:
                 self.adjust_image_widths()
@@ -493,7 +559,9 @@ class CourseNotebookEdit(QTextEdit):
             target_w = min(width, max_w) if width > 0 else max_w
             img_fmt.setWidth(target_w)
             if width > 0:
-                img_fmt.setProperty(QTextFormat.Property.ImageAltText, f"Screenshot|w={target_w}")
+                # the chosen width is stored; a narrower view (the notes drawer) only shows it
+                # smaller (it used to store the drawer's width, so the Notes Hub showed it small too)
+                img_fmt.setProperty(QTextFormat.Property.ImageAltText, f"Screenshot|w={width}")
             else:
                 img_fmt.setProperty(QTextFormat.Property.ImageAltText, "Screenshot")
             c.setCharFormat(img_fmt)
@@ -651,10 +719,10 @@ class CourseNotebookEdit(QTextEdit):
                 if img_rect and fmt:
                     drag = QDrag(self)
                     mime = QMimeData()
-                    img_path = fmt.name()
+                    img_path = notebook_links.local_path(fmt.name())
                     mime.setData("application/x-study-image-relocate", str(doc_pos).encode())
-                    mime.setText("![Screenshot|w={width}]({img_path})".format(
-                                     width=img_rect.width(), img_path=img_path))
+                    mime.setText(notebook_links.image_link(
+                        img_path, "Screenshot|w={width}".format(width=img_rect.width())))
                     drag.setMimeData(mime)
                     if os.path.exists(img_path):
                         pix = QPixmap(img_path).scaled(160, 90, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -818,7 +886,7 @@ class CourseNotebookEdit(QTextEdit):
             }
         """)
 
-        img_path = img_fmt.name()
+        img_path = notebook_links.local_path(img_fmt.name())
 
         # 1. Resize Submenu
         resize_menu = menu.addMenu(tr("📏 Resize Screenshot"))
@@ -858,8 +926,8 @@ class CourseNotebookEdit(QTextEdit):
         copy_img_act.triggered.connect(lambda *_: self._copy_image_to_clipboard(img_path))
 
         copy_md_act = menu.addAction(tr("📝 Copy as Markdown Link"))
-        copy_md_act.triggered.connect(lambda *_: QApplication.clipboard().setText("![Screenshot]({as_posix})".format(
-                                                                                      as_posix=Path(img_path).resolve().as_posix())))
+        copy_md_act.triggered.connect(lambda *_: QApplication.clipboard().setText(
+            notebook_links.image_link(Path(img_path).resolve().as_posix())))
 
         menu.addSeparator()
 
@@ -988,7 +1056,7 @@ class CourseNotebookEdit(QTextEdit):
         posix = Path(img_path).resolve().as_posix()
         mime.setUrls([QUrl.fromLocalFile(img_path)])
         mime.setImageData(QImage(img_path))
-        mime.setText("![Screenshot]({posix})".format(posix=posix))
+        mime.setText(notebook_links.image_link(posix))
         cb.setMimeData(mime)
 
     def _open_image_lightbox(self, img_path: str):
@@ -1016,7 +1084,7 @@ class CourseNotebookEdit(QTextEdit):
         if dest:
             posix = dest.resolve().as_posix()
             cursor = self.textCursor()
-            cursor.insertMarkdown(f"\n\n![Screenshot]({posix})\n\n")
+            cursor.insertMarkdown(f"\n\n{notebook_links.image_link(posix)}\n\n")
             self.adjust_image_widths()
 
     def _on_clear_notebook(self):
@@ -1672,10 +1740,10 @@ class NoteCardWidget(QFrame):
             self.delete_requested.emit(self.note['id'])
 
     def _on_seek(self):
-        v_id = self.note.get('video_id')
-        ts = self.note.get('timestamp_ms', 0)
-        self.play_video_requested.emit(v_id, ts)
-        self.seek_requested.emit(ts)
+        """The note's time: the window opens its lesson (or jumps in it, when it is the one in
+        the player). Only that: a second "seek" sent along with it moved whatever lesson was in
+        the player when the note's lesson could not be opened (file missing, lesson removed)."""
+        self.play_video_requested.emit(self.note.get('video_id'), self.note.get('timestamp_ms', 0))
 
     def _open_image_lightbox(self, path: str):
         dlg = ImageViewerDialog(path, self)
@@ -1722,7 +1790,7 @@ class NoteCardWidget(QFrame):
         posix = Path(snap_path).resolve().as_posix()
         mime.setUrls([QUrl.fromLocalFile(snap_path)])
         mime.setImageData(QImage(snap_path))
-        mime.setText("![Screenshot]({posix})".format(posix=posix))
+        mime.setText(notebook_links.image_link(posix))
         cb.setMimeData(mime)
         if btn:
             orig_text, orig_style = btn.text(), btn.styleSheet()
@@ -1766,8 +1834,8 @@ class NoteCardWidget(QFrame):
         copy_act.triggered.connect(lambda *_: self._copy_snapshot_to_clipboard(snap_path))
 
         copy_md_act = menu.addAction(tr("📝 Copy as Markdown Link"))
-        copy_md_act.triggered.connect(lambda *_: QApplication.clipboard().setText("![Screenshot]({as_posix})".format(
-                                                                                      as_posix=Path(snap_path).resolve().as_posix())))
+        copy_md_act.triggered.connect(lambda *_: QApplication.clipboard().setText(
+            notebook_links.image_link(Path(snap_path).resolve().as_posix())))
 
         menu.addSeparator()
         edit_act = menu.addAction(tr("✏️ Annotate Slide..."))
@@ -1811,7 +1879,7 @@ class NoteCardWidget(QFrame):
             for s in snaps:
                 if os.path.exists(s):
                     posix_path = Path(s).resolve().as_posix()
-                    entry_parts.append(f"![Screenshot]({posix_path})")
+                    entry_parts.append(notebook_links.image_link(posix_path))
 
         tags = self.note.get('tags', '').strip()
         if tags:
@@ -2013,6 +2081,9 @@ class SmartNotesWorkspace(QWidget):
     play_video_requested = pyqtSignal(int, int) # (video_id, timestamp_ms)
     capture_snapshot_requested = pyqtSignal()   # triggers VLC snapshot
     add_snapshot_for_note_requested = pyqtSignal(int) # note_id
+    # the notes drawer shows the same notes and the same waiting slide (see NotesWidget)
+    notes_changed = pyqtSignal()
+    staged_snapshot_changed = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2173,21 +2244,9 @@ class SmartNotesWorkspace(QWidget):
         comp_header = QHBoxLayout()
         comp_header.setSpacing(8)
 
-        self.comp_ts_btn = QPushButton(tr("⏱️ Bookmark at: 00:00"))
-        self.comp_ts_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #202020;
-                color: #3EA6FF;
-                font-weight: bold;
-                border: 1px solid #333333;
-                border-radius: 4px;
-                padding: 4px 8px;
-            }
-            QPushButton:hover {
-                background-color: #2A2A2A;
-            }
-        """)
-        self.comp_ts_btn.setToolTip(tr("Click to sync bookmark with current playback position"))
+        self.comp_ts_btn = QPushButton()
+        self.moment = NoteMoment(self.comp_ts_btn, lambda ms: tr("⏱️ Bookmark at: {format_time}").format(
+            format_time=format_time(ms)))
         comp_header.addWidget(self.comp_ts_btn)
 
         self.comp_snap_btn = QPushButton(tr("📸 Snap Current Frame (Alt+S)"))
@@ -2241,7 +2300,7 @@ class SmartNotesWorkspace(QWidget):
 
         self.remove_snap_btn = QPushButton(tr("✕ Remove Slide"))
         self.remove_snap_btn.setStyleSheet("color: #FF6B6B; font-size: 11px;")
-        self.remove_snap_btn.clicked.connect(self._clear_staged_snapshot)
+        self.remove_snap_btn.clicked.connect(self._discard_staged_snapshot)
         snap_prev_layout.addWidget(self.remove_snap_btn)
         snap_prev_layout.addStretch()
         self.snap_preview_widget.setVisible(False)
@@ -2253,6 +2312,7 @@ class SmartNotesWorkspace(QWidget):
         self.note_input.setMinimumHeight(65)
         self.note_input.setMaximumHeight(110)
         composer_layout.addWidget(self.note_input)
+        self.note_input.textChanged.connect(self._on_note_text_changed)
         for seq in ("Ctrl+Return", "Ctrl+Enter"):
             sc = QShortcut(QKeySequence(seq), self.note_input, self._save_note)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -2390,6 +2450,7 @@ class SmartNotesWorkspace(QWidget):
         """Sets the active video for notes and refreshes view."""
         self.flush_pending_saves()
         self.active_video_id = video_id
+        self.moment.follow(video_id=video_id)
         if playlist_id:
             self.active_playlist_id = playlist_id
         elif video_id:
@@ -2402,11 +2463,18 @@ class SmartNotesWorkspace(QWidget):
     def set_current_time(self, time_ms: int):
         """Syncs the current video timestamp with the note composer."""
         self.current_time_ms = time_ms
-        self.comp_ts_btn.setText(tr("⏱️ Bookmark at: {format_time}").format(format_time=format_time(time_ms)))
+        self.moment.follow(ms=time_ms)
+
+    def _on_note_text_changed(self):
+        if self.note_input.toPlainText().strip():
+            self.moment.pin()
+        elif not self.staged_snapshot_path:
+            self.moment.unpin()
 
     def set_staged_snapshot(self, snapshot_path: str):
         """Displays captured slide frame in composer."""
         if snapshot_path and os.path.exists(snapshot_path):
+            self.moment.pin()                  # the note is about the captured moment
             self.staged_snapshot_path = snapshot_path
             pix = QPixmap(snapshot_path)
             self.snap_prev_img.setPixmap(pix.scaled(130, 70, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -2415,14 +2483,24 @@ class SmartNotesWorkspace(QWidget):
     def _clear_staged_snapshot(self):
         self.staged_snapshot_path = None
         self.snap_preview_widget.setVisible(False)
+        if not self.note_input.toPlainText().strip():
+            self.moment.unpin()
+
+    def _discard_staged_snapshot(self):
+        """✕ Remove Slide: gone from both composers."""
+        self._clear_staged_snapshot()
+        self.staged_snapshot_changed.emit(None)
 
     def _open_staged_editor(self):
         if not self.staged_snapshot_path or not os.path.exists(self.staged_snapshot_path):
             return
         dlg = SnapshotEditorDialog(self.staged_snapshot_path, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            from PyQt6.QtGui import QPixmapCache
+            QPixmapCache.clear()
             pix = QPixmap(self.staged_snapshot_path)
             self.snap_prev_img.setPixmap(pix.scaled(130, 70, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.staged_snapshot_changed.emit(self.staged_snapshot_path)
 
     def _on_capture_snapshot(self):
         self.capture_snapshot_requested.emit()
@@ -2453,21 +2531,24 @@ class SmartNotesWorkspace(QWidget):
         self._reload_course_notebook()
 
     def _save_note(self):
-        if not self.active_video_id:
-            return
         text = self.note_input.toPlainText().strip()
         if not text and not self.staged_snapshot_path:
             return                     # a slide alone is a note; an empty form is not
         tags = self.tag_input.text().strip()
         from ui.notes_widget import save_note_or_explain     # imports this module
-        if not save_note_or_explain(self, self.active_video_id, self.current_time_ms, text,
-                                    self.staged_snapshot_path, tags):
+        video_id, time_ms = self.moment.video_and_time()
+        if not save_note_or_explain(self, video_id, time_ms, text, self.staged_snapshot_path, tags):
             return                     # the text stays in the box
 
         self.note_input.clear()
         self.tag_input.clear()
+        had_slide = self.staged_snapshot_path is not None
         self._clear_staged_snapshot()
+        self.moment.unpin()
         self.refresh_notes()
+        if had_slide:
+            self.staged_snapshot_changed.emit(None)    # saved with this note: not waiting any more
+        self.notes_changed.emit()
 
     def _show_export_menu(self):
         """Displays the export dropdown menu directly beneath the button."""
@@ -2512,7 +2593,7 @@ class SmartNotesWorkspace(QWidget):
         card.seek_requested.connect(self.seek_requested.emit)
         card.play_video_requested.connect(self.play_video_requested.emit)
         card.delete_requested.connect(self._on_delete_note)
-        card.note_updated.connect(self.refresh_notes)
+        card.note_updated.connect(self._on_card_changed)
         card.copy_to_notebook_requested.connect(self._on_note_copied_to_notebook)
         card.add_snapshot_requested.connect(self.add_snapshot_for_note_requested.emit)
         return card
@@ -2521,10 +2602,15 @@ class SmartNotesWorkspace(QWidget):
         """The note cards currently listed, top to bottom."""
         return self.card_list.listed()
 
+    def _on_card_changed(self, *_):
+        self.refresh_notes()
+        self.notes_changed.emit()
+
     def _on_delete_note(self, note_id: int):
         database.delete_note(note_id)
         self.card_list.discard(note_id)
         self.refresh_notes()
+        self.notes_changed.emit()
 
     # === EXPORT HANDLERS ===
 
@@ -2548,7 +2634,7 @@ class SmartNotesWorkspace(QWidget):
                                                                  title=title))
 
     def _export_wiki_markdown(self):
-        folder = QFileDialog.getExistingDirectory(self, tr("Choose the Folder of Your Markdown Notes"))
+        folder = QFileDialog.getExistingDirectory(self, tr("Choose the Folder of Your Markdown Notes"), export_start_path())
         if not folder:
             return
         if self.active_video_id:
@@ -2567,7 +2653,7 @@ class SmartNotesWorkspace(QWidget):
             DarkMessageBox.warning(self, tr("No Notes Available"), tr("Please select a course or lesson to export notes."))
 
     def _export_flashcards(self):
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save Flashcards"), "study_flashcards.tsv", tr("TSV Files (*.tsv)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save Flashcards"), export_start_path("study_flashcards.tsv"), tr("TSV Files (*.tsv)"))
         if not file_path:
             return
         if self.active_video_id:
@@ -2588,7 +2674,7 @@ class SmartNotesWorkspace(QWidget):
             DarkMessageBox.warning(self, tr("No Notes Available"), tr("Please select a course or lesson to export notes."))
 
     def _export_html(self):
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save HTML Study Guide"), "study_guide.html", tr("HTML Files (*.html)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Save HTML Study Guide"), export_start_path("study_guide.html"), tr("HTML Files (*.html)"))
         if not file_path:
             return
         if self.active_video_id:
@@ -2614,7 +2700,7 @@ class SmartNotesWorkspace(QWidget):
         if not playlist_id:
             DarkMessageBox.warning(self, tr("No Course Playlist"), tr("Please select or open a course playlist to export the entire course study guide."))
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (Markdown)"), "course_study_guide.md", tr("Markdown Files (*.md)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (Markdown)"), export_start_path("course_study_guide.md"), tr("Markdown Files (*.md)"))
         if not file_path:
             return
         out_path = database.export_course_study_guide_markdown(playlist_id, file_path)
@@ -2632,7 +2718,7 @@ class SmartNotesWorkspace(QWidget):
         if not playlist_id:
             DarkMessageBox.warning(self, tr("No Course Playlist"), tr("Please select or open a course playlist to export the entire course study guide."))
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (HTML)"), "course_study_guide.html", tr("HTML Files (*.html)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Study Guide (HTML)"), export_start_path("course_study_guide.html"), tr("HTML Files (*.html)"))
         if not file_path:
             return
         out_path = database.export_course_study_guide_html(playlist_id, file_path)
@@ -2658,7 +2744,7 @@ class SmartNotesWorkspace(QWidget):
         if not playlist_id:
             DarkMessageBox.warning(self, tr("No Course Playlist"), tr("Please select or open a course playlist to export as JSON."))
             return
-        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Notes (JSON)"), "course_notes_export.json", tr("JSON Files (*.json)"))
+        file_path, _ = QFileDialog.getSaveFileName(self, tr("Export Course Notes (JSON)"), export_start_path("course_notes_export.json"), tr("JSON Files (*.json)"))
         if not file_path:
             return
         out_path = database.export_course_to_json(playlist_id, file_path)

@@ -15,6 +15,7 @@ import config
 # Import VLC after config setup
 import vlc
 import database
+from i18n import tr
 
 
 def frame_output_wanted() -> bool:
@@ -371,13 +372,14 @@ class VLCPlayer(QObject):
     seeked = pyqtSignal(int)                        # a seek was requested (target ms)
     cue_finished = pyqtSignal()                     # load_video(cue=True): paused on the resume frame
     input_starting = pyqtSignal(dict)               # a lesson's input starts: opened, or played
-                                                    # again after it ended (LibVLC forgets the
+                                                    # again after a stop (LibVLC forgets the
                                                     # subtitle timing and added files then)
 
     # Internal: LibVLC event callbacks run on a LibVLC thread and must not call LibVLC
     # functions (deadlock risk). They only emit these, handled on the Qt main thread.
     _vlc_end_reached = pyqtSignal()
     _vlc_error = pyqtSignal()
+    _vlc_playing = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -393,6 +395,9 @@ class VLCPlayer(QObject):
         self.software_decoding_wanted = None
         self.decoding_in_software = False
         self.play_wanted = False      # play() was the last word (not pause, stop or a cue)
+        # Pause asked for while LibVLC was still opening the lesson: it cannot pause yet (its
+        # pause() would play, set_pause() would stop it), so it is paused when it starts playing
+        self._pause_when_playing = False
 
         # VLC Instance and Player
         vlc_args = [
@@ -453,6 +458,7 @@ class VLCPlayer(QObject):
 
         self._vlc_end_reached.connect(self._handle_end_reached, Qt.ConnectionType.QueuedConnection)
         self._vlc_error.connect(self._handle_vlc_error, Qt.ConnectionType.QueuedConnection)
+        self._vlc_playing.connect(self._handle_playing, Qt.ConnectionType.QueuedConnection)
 
         # Connect VLC Event Manager
         self._setup_vlc_events()
@@ -528,6 +534,7 @@ class VLCPlayer(QObject):
         events = self.media_player.event_manager()
         events.event_attach(vlc.EventType.MediaPlayerEndReached, self._on_vlc_end_reached)
         events.event_attach(vlc.EventType.MediaPlayerEncounteredError, self._on_vlc_error)
+        events.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_vlc_playing)
 
     def _on_vlc_end_reached(self, event):
         """LibVLC thread: hand off to the Qt thread."""
@@ -537,35 +544,60 @@ class VLCPlayer(QObject):
         """LibVLC thread: hand off to the Qt thread."""
         self._vlc_error.emit()
 
+    def _on_vlc_playing(self, event):
+        """LibVLC thread: hand off to the Qt thread."""
+        self._vlc_playing.emit()
+
+    def _handle_playing(self):
+        """Qt thread: LibVLC started playing. A pause asked for while it was opening is done now."""
+        if self._pause_when_playing:
+            self._pause_when_playing = False
+            if (not self.play_wanted and not self.cueing
+                    and self.media_player.get_state() == vlc.State.Playing):
+                self.media_player.set_pause(1)
+
     def _handle_end_reached(self):
         """Qt thread: called when the media finished playing."""
+        if self.media_player.get_state() != vlc.State.Ended:
+            return                       # the end of an input that is gone (another lesson opened)
         if self.cueing:                  # only opened, never watched: not a finished lesson
             self._cancel_cue()
             return
-        cur_t = self.get_time()
-        dur = self.get_duration() or self.current_duration_ms
-        # Protect against spurious end-reached events during window resizing/buffering
-        if dur > 5000 and 0 < cur_t < dur - 3000:
+        cur_t = self.media_player.get_time()
+        if cur_t <= 0:
+            # Nothing could be read (a damaged file, or not a video at all): LibVLC reports no
+            # error for such files, it just ends. Not a finished lesson.
+            self._report_unplayable()
             return
-
+        dur = self.get_duration() or self.current_duration_ms
         if self.current_video:
-            # Mark video as completed in database
-            database.mark_video_completed(self.current_video['id'], True)
-            if self.current_duration_ms > 0:
-                database.update_video_progress(
-                    self.current_video['id'],
-                    self.current_duration_ms,
-                    self.current_duration_ms
-                )
-                self.progress_saved.emit(self.current_video['id'], self.current_duration_ms, self.current_duration_ms, 100.0)
+            if dur > 5000 and cur_t < dur - 3000:
+                # The file ends before the length in its header (cut off, a download that did
+                # not finish): it is over, but only what was watched counts
+                self.save_current_progress()
+            else:
+                database.mark_video_completed(self.current_video['id'], True)
+                if self.current_duration_ms > 0:
+                    database.update_video_progress(
+                        self.current_video['id'],
+                        self.current_duration_ms,
+                        self.current_duration_ms
+                    )
+                    self.progress_saved.emit(self.current_video['id'], self.current_duration_ms, self.current_duration_ms, 100.0)
         self.state_changed.emit("Finished")
         self.media_finished.emit()
 
     def _handle_vlc_error(self):
+        if self.media_player.get_state() != vlc.State.Error:
+            return                       # an error of an input that is gone (another lesson opened)
+        self._report_unplayable()
+
+    def _report_unplayable(self):
         self._cancel_cue()
+        self.play_wanted = False
         name = self.current_video.get('file_name', '') if self.current_video else ''
         self.state_changed.emit("Stopped")
-        self.playback_error.emit(f"VLC could not play this file:\n{name}")
+        self.playback_error.emit(tr("VLC could not play this file:\n{name}").format(name=name))
 
     def load_video(self, video_dict: dict, resume: bool = True, auto_play: bool = True,
                    cue: bool = False):
@@ -581,6 +613,7 @@ class VLCPlayer(QObject):
         # Save previous video progress before switching
         self.save_current_progress()
         self._cancel_cue()
+        self._pause_when_playing = False
 
         # Always fetch freshest record from DB
         fresh_vid = database.get_video_by_id(video_dict['id']) or video_dict
@@ -702,16 +735,31 @@ class VLCPlayer(QObject):
         self.cueing = self.cued = False
 
     def _known_time(self) -> int:
-        """The current position; while a cue is still opening, or when LibVLC has no time
+        """The current position; while a cue is still opening or the jump to the saved position
+        is still to come (LibVLC says 0 while it opens a lesson), or when LibVLC has no time
         (nothing started, stopped), the position the lesson is at for the user."""
-        if self.cueing:
+        if self.cueing or (not self._has_resumed and self._target_resume_ms > 0):
             return self._target_resume_ms
         t = self.media_player.get_time()
         return t if t >= 0 else max(0, self.last_saved_time_ms)
 
+    def has_ended(self) -> bool:
+        """The lesson's input is over: it played to its end, or could not be played. LibVLC 3
+        keeps such an input and ignores play() on it (and returns 0) and set_time() (the
+        reported time changes, nothing plays; checked with 3.0.23), so the lesson has to be
+        opened again."""
+        return bool(self.current_video) and self.media_player.get_state() in (vlc.State.Ended,
+                                                                                vlc.State.Error)
+
     def play(self):
-        """Starts or resumes playback."""
+        """Starts or resumes playback. A lesson that played to its end starts again from the
+        beginning (one that could not be played is tried again)."""
+        if not self.current_video:
+            return False                       # nothing loaded (e.g. a media Play key at start)
+        if self.has_ended():
+            return self.load_video(self.current_video, resume=False, auto_play=True)
         self.play_wanted = True
+        self._pause_when_playing = False
         if self.cueing and self._cue_seeked:
             self._has_resumed = True          # the cue already jumped to the resume point
         self._cancel_cue()
@@ -719,7 +767,7 @@ class VLCPlayer(QObject):
         if state == vlc.State.Paused:
             self.media_player.set_pause(0)
             res = 0
-        elif state in (vlc.State.Stopped, vlc.State.Ended) and self.current_video:
+        elif state == vlc.State.Stopped and self.current_video:
             self.input_starting.emit(self.current_video)
             res = self.media_player.play()
             saved_ms = getattr(self, 'last_saved_time_ms', 0)
@@ -740,13 +788,17 @@ class VLCPlayer(QObject):
         return res == 0
 
     def pause(self):
-        """Pauses playback."""
+        """Pauses playback. Never starts it: LibVLC's own pause() plays a lesson that is not
+        playing (a paused one, or one still opening), so a Pause key on a paused lesson used to
+        start it."""
         self.play_wanted = False
-        state = self.media_player.get_state()
-        if state == vlc.State.Playing:
-            self.media_player.set_pause(1)
-        else:
-            self.media_player.pause()
+        mp = self.media_player
+        state = mp.get_state()
+        if state == vlc.State.Playing or (state == vlc.State.Buffering and mp.can_pause()):
+            mp.set_pause(1)
+        elif (state in (vlc.State.NothingSpecial, vlc.State.Opening, vlc.State.Buffering)
+              and self.current_video and not self.cueing):
+            self._pause_when_playing = True     # still opening: paused once it plays
         self.save_current_progress()
         self.state_changed.emit("Paused")
 
@@ -757,8 +809,7 @@ class VLCPlayer(QObject):
         if self.cueing:                       # still opening muted: the user wants to watch
             self.play()
             return
-        state = self.media_player.get_state()
-        if state == vlc.State.Playing or self.media_player.is_playing():
+        if self.is_playing_or_starting():     # also a lesson still opening to play
             self.pause()
         else:
             self.play()
@@ -766,6 +817,7 @@ class VLCPlayer(QObject):
     def stop(self):
         """Stops playback and saves position."""
         self.play_wanted = False
+        self._pause_when_playing = False
         self.save_current_progress()
         self._cancel_cue()
         self.poll_timer.stop()
@@ -800,6 +852,7 @@ class VLCPlayer(QObject):
             try:
                 player.event_manager().event_detach(vlc.EventType.MediaPlayerEndReached)
                 player.event_manager().event_detach(vlc.EventType.MediaPlayerEncounteredError)
+                player.event_manager().event_detach(vlc.EventType.MediaPlayerPlaying)
             except Exception:
                 pass
             player.stop()
@@ -821,6 +874,10 @@ class VLCPlayer(QObject):
         """Seeks to an exact millisecond position reliably across the entire length."""
         if ms < 0:
             ms = 0
+        if self.has_ended():
+            # Played to its end: opened again and paused at the new point (the cue below jumps
+            # there), as a paused lesson shows the point it is moved to; Play goes on from it
+            self.load_video(self.current_video, resume=False, auto_play=False, cue=True)
 
         dur = self.current_duration_ms
         if dur <= 0:
@@ -835,6 +892,10 @@ class VLCPlayer(QObject):
         if self.cueing:
             # Still opening: the cue jumps there instead of to the saved position
             self._target_resume_ms, self._cue_seeked = int(ms), False
+        elif not self._has_resumed and self._target_resume_ms > 0:
+            # The jump to the saved position has not happened yet (the lesson is opening): it
+            # goes here instead, or it would undo this seek (an arrow key right after a click)
+            self._target_resume_ms = int(ms)
         if dur > 0:
             ratio = max(0.0, min(1.0, ms / float(dur)))
             self.media_player.set_time(int(ms))

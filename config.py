@@ -18,7 +18,7 @@ if sys.platform == "win32":
                 pass
 
 APP_NAME = "Study Media Player"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"

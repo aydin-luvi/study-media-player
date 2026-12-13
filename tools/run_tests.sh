@@ -42,7 +42,7 @@ echo "== Database, migration, merge/export, widget, notes layout, notebooks/quic
     tests/test_library_location.py \
     tests/test_notes_layout.py tests/test_notebooks_and_resume.py tests/test_safeguard_library.py \
     tests/test_speed_and_responsiveness.py tests/test_window_state.py tests/test_windows_integration.py \
-    tests/test_macos_integration.py tests/test_playback_frames.py tests/test_subtitles.py \
+    tests/test_macos_integration.py tests/test_playback_frames.py tests/test_player_states.py tests/test_subtitles.py \
     tests/test_translations.py -q -p no:cacheprovider "$@"
 status=$(step_status $?)
 

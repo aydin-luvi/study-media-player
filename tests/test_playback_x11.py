@@ -12,7 +12,9 @@ import time
 from pathlib import Path
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QImage
+from PyQt6.QtTest import QTest
 
 import config
 import database
@@ -115,6 +117,17 @@ def test_real_lecture_plays_seeks_snapshots_and_completes(qapp, real_db, real_vi
         v = database.get_video_by_id(lesson["id"])
         print("after end:", {k: v[k] for k in ("is_completed", "progress_pct", "last_position_ms")})
         assert v["is_completed"] == 1 and v["progress_pct"] == 100.0
+
+        # Play after the end starts the lesson again from the beginning (LibVLC 3 ignores
+        # play() on a finished input; test_playback_frames covers the other ways)
+        process_events(qapp, 300)
+        assert w.player.has_ended()
+        started = time.monotonic()
+        QTest.mouseClick(w.controls_widget.play_btn, Qt.MouseButton.LeftButton)
+        assert wait_until(qapp, lambda: w.player.is_playing() and w.player.get_time() > 1000, 10), \
+            f"not playing again: {w.player.media_player.get_state()}, {w.player.get_time()} ms"
+        print(f"played again: at {w.player.get_time()} ms, {time.monotonic() - started:.2f} s after the click")
+        assert w.player.get_time() <= (time.monotonic() - started) * 1000 + 1500
         assert no_modal_dialogs == []
     finally:
         dispose(qapp, w)

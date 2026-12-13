@@ -246,7 +246,7 @@ def _lesson_heading(index: int, title: str) -> str:
     """'Lesson 19: Power of Three Box' - a title that starts with its own number ("19-Power of
     Three Box") does not repeat it."""
     m = re.match(rf"0*{index}(?!\d)\s*[-.):_]?\s*(?=\S)", title or "")
-    return f"Lesson {index}: {title[m.end():] if m else title}"
+    return tr("Lesson {n}: {title}").format(n=index, title=title[m.end():] if m else title)
 
 
 def _lesson_info(v: dict, n_notes: int) -> str:
@@ -291,13 +291,15 @@ def export_course_document(playlist_id: int, target_file: str) -> dict:
         + "  ·  " + tr("{notes} in {lessons}").format(notes=_count(n_notes, 'note'),
                                                        lessons=_count(lessons_with_notes, 'lesson'))))
 
+    # notebooks are read as the editor reads them (database.localize_notebook_markdown): picture
+    # links of a moved library, or with a space in their folder, are pictures there too
     if notebook.strip():
         doc.heading(2, tr("Course notebook"))
-        doc.text_block(notebook, markdown=True)
+        doc.text_block(database.localize_notebook_markdown(notebook), markdown=True)
     extra_books = database.extra_notebooks_with_text(playlist_id)
     for book in extra_books:
-        doc.heading(2, f"Notebook: {book['title']}")
-        doc.text_block(book["note_text"], markdown=True)
+        doc.heading(2, tr("Notebook: {title}").format(title=book["title"]))
+        doc.text_block(database.localize_notebook_markdown(book["note_text"]), markdown=True)
 
     for index, v in enumerate(videos, 1):
         lesson_notes = notes_by_video.get(v["id"])
